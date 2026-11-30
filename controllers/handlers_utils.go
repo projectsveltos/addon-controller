@@ -397,6 +397,38 @@ func isResourceNamespaceValid(profile client.Object, policy *unstructured.Unstru
 	return true
 }
 
+// internalManagedKinds are resource kinds addon-controller itself creates and relies on for its
+// own bookkeeping (ClusterSummary, ClusterConfiguration, ClusterReport) or that drive the
+// pull-mode agent (ConfigurationGroup, ConfigurationBundle). Letting a Profile deploy one of
+// these into the management cluster would let a tenant forge, for instance, a ClusterSummary
+// whose templateResourceRefs/policyRefs/etc are read with the controller's own rights, regardless
+// of which namespace those references point to.
+var (
+	internalManagedKinds = map[schema.GroupKind]bool{
+		{Group: configv1beta1.GroupVersion.Group, Kind: configv1beta1.ClusterSummaryKind}:              true,
+		{Group: configv1beta1.GroupVersion.Group, Kind: configv1beta1.ClusterConfigurationKind}:        true,
+		{Group: configv1beta1.GroupVersion.Group, Kind: configv1beta1.ClusterReportKind}:               true,
+		{Group: libsveltosv1beta1.GroupVersion.Group, Kind: libsveltosv1beta1.ConfigurationGroupKind}:  true,
+		{Group: libsveltosv1beta1.GroupVersion.Group, Kind: libsveltosv1beta1.ConfigurationBundleKind}: true,
+	}
+)
+
+// isResourceKindAllowedForLocalProfileDeploy reports whether policy's kind may be deployed to the
+// management cluster by a Profile. ClusterProfile is admin-level and is not restricted here.
+func isResourceKindAllowedForLocalProfileDeploy(profile client.Object, policy *unstructured.Unstructured,
+	deployingToMgmtCluster bool) bool {
+
+	if !deployingToMgmtCluster {
+		return true
+	}
+
+	if profile.GetObjectKind().GroupVersionKind().Kind != configv1beta1.ProfileKind {
+		return true
+	}
+
+	return !internalManagedKinds[policy.GroupVersionKind().GroupKind()]
+}
+
 func applyPatches(ctx context.Context, clusterSummary *configv1beta1.ClusterSummary,
 	referencedUnstructured []*unstructured.Unstructured, mgmtResources map[string]*unstructured.Unstructured,
 	logger logr.Logger) ([]*unstructured.Unstructured, error) {
@@ -527,7 +559,13 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 		}
 
 		if !isResourceNamespaceValid(profile, policy, deployingToMgmtCluster) {
-			return nil, fmt.Errorf("profile can only deploy resource in same namespace in the management cluster")
+			msg := "profile can only deploy resource in same namespace in the management cluster"
+			return nil, &configv1beta1.NonRetriableError{Message: msg}
+		}
+
+		if !isResourceKindAllowedForLocalProfileDeploy(profile, policy, deployingToMgmtCluster) {
+			msg := fmt.Sprintf("profile cannot deploy resource kind %s to the management cluster", policy.GetKind())
+			return nil, &configv1beta1.NonRetriableError{Message: msg}
 		}
 
 		logger.V(logs.LogDebug).Info(fmt.Sprintf("deploying resource %s %s/%s (deploy to management cluster: %v)",

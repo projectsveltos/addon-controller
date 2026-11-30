@@ -44,27 +44,31 @@ const (
 )
 
 var (
-	ReconcileDeleteCommon                 = reconcileDeleteCommon
-	ClusterProfileReconcileDelete         = (*ClusterProfileReconciler).reconcileDelete
-	ProfileReconcileDelete                = (*ProfileReconciler).reconcileDelete
-	UpdateClusterSummaries                = updateClusterSummaries
-	CreateClusterSummary                  = createClusterSummary
-	UpdateClusterSummary                  = updateClusterSummary
-	UpdateClusterConfigurations           = updateClusterConfigurations
-	UpdateClusterConfigurationWithProfile = updateClusterConfigurationWithProfile
-	CleanClusterConfiguration             = cleanClusterConfiguration
-	CleanClusterConfigurations            = cleanClusterConfigurations
-	CleanClusterReports                   = cleanClusterReports
-	CleanClusterSummaries                 = cleanClusterSummaries
-	UpdateClusterSummarySyncMode          = updateClusterSummarySyncMode
-	UpdateClusterReports                  = updateClusterReports
-	GetMatchingClusters                   = getMatchingClusters
-	IsProfilePaused                       = isProfilePaused
-	GetMaxUpdate                          = getMaxUpdate
-	ReviseUpdatedAndUpdatingClusters      = reviseUpdatedAndUpdatingClusters
-	GetUpdatedAndUpdatingClusters         = getUpdatedAndUpdatingClusters
-	ReviseUpdatingClusterList             = reviseUpdatingClusterList
-	GrantsPullModeEligibility             = grantsPullModeEligibility
+	ReconcileDeleteCommon                      = reconcileDeleteCommon
+	ClusterProfileReconcileDelete              = (*ClusterProfileReconciler).reconcileDelete
+	ProfileReconcileDelete                     = (*ProfileReconciler).reconcileDelete
+	UpdateClusterSummaries                     = updateClusterSummaries
+	CreateClusterSummary                       = createClusterSummary
+	UpdateClusterSummary                       = updateClusterSummary
+	UpdateClusterConfigurations                = updateClusterConfigurations
+	UpdateClusterConfigurationWithProfile      = updateClusterConfigurationWithProfile
+	CleanClusterConfiguration                  = cleanClusterConfiguration
+	CleanClusterConfigurations                 = cleanClusterConfigurations
+	CleanClusterReports                        = cleanClusterReports
+	CleanClusterSummaries                      = cleanClusterSummaries
+	UpdateClusterSummarySyncMode               = updateClusterSummarySyncMode
+	UpdateClusterReports                       = updateClusterReports
+	GetMatchingClusters                        = getMatchingClusters
+	IsProfilePaused                            = isProfilePaused
+	GetMaxUpdate                               = getMaxUpdate
+	ReviseUpdatedAndUpdatingClusters           = reviseUpdatedAndUpdatingClusters
+	GetUpdatedAndUpdatingClusters              = getUpdatedAndUpdatingClusters
+	ReviseUpdatingClusterList                  = reviseUpdatingClusterList
+	GrantsPullModeEligibility                  = grantsPullModeEligibility
+	IsResourceKindAllowedForLocalProfileDeploy = isResourceKindAllowedForLocalProfileDeploy
+	BuildKustomization                         = buildKustomization
+	NewConfinedKustomizeFileSystem             = newConfinedKustomizeFileSystem
+	RejectSymlinksUnder                        = rejectSymlinksUnder
 )
 
 var (
@@ -73,9 +77,10 @@ var (
 )
 
 var (
-	RequeueProfileForCluster   = (*ProfileReconciler).requeueProfileForCluster
-	LimitReferencesToNamespace = (*ProfileReconciler).limitReferencesToNamespace
-	GetClustersFromSets        = (*ProfileReconciler).getClustersFromSets
+	RequeueProfileForCluster     = (*ProfileReconciler).requeueProfileForCluster
+	LimitReferencesToNamespace   = (*ProfileReconciler).limitReferencesToNamespace
+	GetClustersFromSets          = (*ProfileReconciler).getClustersFromSets
+	IsProfileClusterSummaryValid = isProfileClusterSummaryValid
 )
 
 var (

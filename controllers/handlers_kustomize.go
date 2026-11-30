@@ -771,6 +771,16 @@ func deployKustomizeRef(ctx context.Context, c client.Client, remoteRestConfig *
 
 	defer os.RemoveAll(tmpDir)
 
+	// tmpDir must be canonicalized before dirPath (below) is derived from it, or a
+	// legitimate path kustomize derives internally from its own root would stop having
+	// this root as a prefix and would be wrongly rejected as escaping it. See
+	// secureKustomizeContentDir.
+	var fs filesys.FileSystem
+	tmpDir, fs, err = secureKustomizeContentDir(tmpDir)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	// Path can be expressed as a template and instantiate using Cluster fields and
 	// TemplateResourceRefs-collected resources.
 	instantiatedPath, err := instantiateTemplateValues(ctx, getManagementClusterConfig(), getManagementClusterClient(),
@@ -844,8 +854,6 @@ func deployKustomizeRef(ctx context.Context, c client.Client, remoteRestConfig *
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to write modified kustomization.yaml: %w", err)
 	}
-
-	fs := filesys.MakeFsOnDisk()
 
 	var resMap resmap.ResMap
 	resMap, err = buildKustomization(fs, dirPath)

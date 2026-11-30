@@ -23,6 +23,10 @@ import (
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 )
 
+const (
+	ClusterReportKind = "ClusterReport"
+)
+
 // HelmAction represents the type of action on a give resource or helm release
 type HelmAction string
 

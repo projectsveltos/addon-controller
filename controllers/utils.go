@@ -532,6 +532,39 @@ func removeStaleResourceSummary(ctx context.Context, clusterNamespace, clusterNa
 	return nil
 }
 
+// removeOwnResourceSummary deletes the ResourceSummary of the ClusterSummary from the management cluster, releasing
+// its drift-detection-manager finalizer first. Only for a deleted cluster in agentless mode without grouping: the
+// finalizer only lets drift-detection-manager drop the in-memory state it keeps for the ResourceSummary, and that
+// drift-detection-manager is removed with the cluster. Each ClusterSummary has a single ResourceSummary, found by
+// name, so many ClusterSummaries of the same cluster never write the same object.
+func removeOwnResourceSummary(ctx context.Context, clusterSummary *configv1beta1.ClusterSummary,
+	logger logr.Logger) error {
+
+	c := getManagementClusterClient()
+
+	rsName := getResourceSummaryNameInfo(clusterSummary.Spec.ClusterNamespace, clusterSummary.Name)
+	resourceSummary := &libsveltosv1beta1.ResourceSummary{}
+	err := c.Get(ctx, rsName, resourceSummary)
+	if err != nil {
+		return client.IgnoreNotFound(err)
+	}
+
+	if err := releaseResourceSummaryFinalizer(ctx, c, resourceSummary, logger); err != nil {
+		return err
+	}
+
+	// Releasing the finalizer of a ResourceSummary already being deleted removes it.
+	if !resourceSummary.DeletionTimestamp.IsZero() {
+		return nil
+	}
+
+	err = client.IgnoreNotFound(c.Delete(ctx, resourceSummary))
+	if err != nil {
+		logger.V(logs.LogInfo).Info(fmt.Sprintf("failed to delete resourceSummary instance: %v", err))
+	}
+	return err
+}
+
 func releaseResourceSummaryFinalizer(ctx context.Context, c client.Client, rs *libsveltosv1beta1.ResourceSummary,
 	logger logr.Logger) error {
 
@@ -541,7 +574,7 @@ func releaseResourceSummaryFinalizer(ctx context.Context, c client.Client, rs *l
 	}
 
 	logger.V(logs.LogInfo).Info(fmt.Sprintf(
-		"no drift-detection-manager left, releasing finalizer of resourceSummary %s/%s", rs.Namespace, rs.Name))
+		"releasing finalizer of resourceSummary %s/%s of a deleted cluster", rs.Namespace, rs.Name))
 	// The cached copy can be stale: a ResourceSummary already gone needs nothing more.
 	err := client.IgnoreNotFound(c.Patch(ctx, rs, patch))
 	if err != nil {

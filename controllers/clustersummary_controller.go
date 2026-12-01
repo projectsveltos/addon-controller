@@ -2252,16 +2252,15 @@ func (r *ClusterSummaryReconciler) handleDeletedCluster(ctx context.Context,
 	logger.V(logs.LogDebug).Info("remove drift-detection-manager resources from management cluster")
 	cs := clusterSummaryScope.ClusterSummary
 
-	// No drift-detection-manager comes back for a deleted cluster, so with none left nothing else
-	// releases the finalizer of its ResourceSummaries.
-	releaseFinalizer, err := isDriftDetectionManagerGone(ctx, cs.Spec.ClusterNamespace, cs.Spec.ClusterName,
-		cs.Spec.ClusterType)
-	if err != nil {
-		return err
+	if getAgentInMgmtCluster() && !isDriftDetectionGroupingEnabled() {
+		// The drift-detection-manager of the cluster is removed with it by removeStaleDriftDetectionResources,
+		// which also removes the version ConfigMap. Nothing here depends on it, so there is nothing to wait for,
+		// and its finalizer is released for the case it is already gone (or never comes back).
+		return removeOwnResourceSummary(ctx, cs, logger)
 	}
 
-	err = removeStaleResourceSummary(ctx, cs.Spec.ClusterNamespace, cs.Spec.ClusterName, cs.Spec.ClusterType,
-		releaseFinalizer, logger)
+	err := removeStaleResourceSummary(ctx, cs.Spec.ClusterNamespace, cs.Spec.ClusterName, cs.Spec.ClusterType,
+		false, logger)
 	if err != nil {
 		logger.V(logs.LogInfo).Info(
 			fmt.Sprintf("failed to remove resourceSummary instances from management cluster: %v", err))

@@ -1286,7 +1286,9 @@ var _ = Describe("ClustersummaryController", func() {
 		Expect(result.RequeueAfter).To(BeZero())
 	})
 
-	It("reconcileDelete releases the ResourceSummaries of a deleted cluster with no drift-detection-manager", func() {
+	It("reconcileDelete releases the ResourceSummary of a deleted cluster, without waiting for "+
+		"the drift-detection-manager", func() {
+
 		controllers.SetAgentInMgmtCluster(true)
 		controllers.SetAgentClustersPerInstance(1)
 
@@ -1294,7 +1296,17 @@ var _ = Describe("ClustersummaryController", func() {
 		now := metav1.NewTime(time.Now())
 		clusterSummary.DeletionTimestamp = &now
 
-		rs := createResourceSummaryWithFinalizer(cluster.Namespace, cluster.Name, libsveltosv1beta1.ClusterTypeCapi)
+		rs := createNamedResourceSummaryWithFinalizer(clusterSummary.Name, clusterSummary.Spec.ClusterNamespace,
+			cluster.Name, libsveltosv1beta1.ClusterTypeCapi)
+		// The drift-detection-manager is still there: removeStaleDriftDetectionResources removes it.
+		ddm := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: controllers.GetDriftDetectionNamespaceInMgmtCluster(sveltosNamespace),
+				Name:      randomString(),
+			},
+		}
+		createDriftDetectionManager(controllers.GetDriftDetectionManagerLabels(cluster.Namespace, cluster.Name,
+			libsveltosv1beta1.ClusterTypeCapi), ddm.Name)
 
 		// No cluster.
 		initObjects := []client.Object{
@@ -1318,55 +1330,50 @@ var _ = Describe("ClustersummaryController", func() {
 			configv1beta1.ClusterSummaryFinalizer)).To(BeFalse())
 		err := testEnv.GetAPIReader().Get(context.TODO(), client.ObjectKeyFromObject(rs), &libsveltosv1beta1.ResourceSummary{})
 		Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		// Left for removeStaleDriftDetectionResources.
+		Expect(testEnv.GetAPIReader().Get(context.TODO(), client.ObjectKeyFromObject(ddm), &appsv1.Deployment{})).To(Succeed())
+
+		Expect(testEnv.Delete(context.TODO(), ddm)).To(Succeed())
 	})
 
-	It("reconcileDelete waits for the drift-detection-manager to release the ResourceSummaries of a deleted cluster",
-		func() {
-			controllers.SetAgentInMgmtCluster(true)
-			controllers.SetAgentClustersPerInstance(1)
+	It("reconcileDelete waits for the drift-detection-manager to release the ResourceSummaries of a deleted cluster "+
+		"when drift-detection-manager does not run in the management cluster", func() {
 
-			controllerutil.AddFinalizer(clusterSummary, configv1beta1.ClusterSummaryFinalizer)
-			now := metav1.NewTime(time.Now())
-			clusterSummary.DeletionTimestamp = &now
+		controllers.SetAgentInMgmtCluster(false)
 
-			rs := createResourceSummaryWithFinalizer(cluster.Namespace, cluster.Name, libsveltosv1beta1.ClusterTypeCapi)
-			ddm := &appsv1.Deployment{
-				ObjectMeta: metav1.ObjectMeta{
-					Namespace: controllers.GetDriftDetectionNamespaceInMgmtCluster(sveltosNamespace),
-					Name:      randomString(),
-				},
-			}
-			createDriftDetectionManager(controllers.GetDriftDetectionManagerLabels(cluster.Namespace, cluster.Name,
-				libsveltosv1beta1.ClusterTypeCapi), ddm.Name)
+		controllerutil.AddFinalizer(clusterSummary, configv1beta1.ClusterSummaryFinalizer)
+		now := metav1.NewTime(time.Now())
+		clusterSummary.DeletionTimestamp = &now
 
-			// No cluster.
-			initObjects := []client.Object{
-				clusterProfile,
-				clusterSummary,
-			}
+		rs := createResourceSummaryWithFinalizer(cluster.Namespace, cluster.Name, libsveltosv1beta1.ClusterTypeCapi)
 
-			c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(initObjects...).WithObjects(initObjects...).Build()
+		// No cluster.
+		initObjects := []client.Object{
+			clusterProfile,
+			clusterSummary,
+		}
 
-			logger := textlogger.NewLogger(textlogger.NewConfig())
-			dep := fakedeployer.GetClient(context.TODO(), logger, c)
-			clusterSummaryReconciler := getClusterSummaryReconciler(c, dep)
-			clusterSummaryScope := getClusterSummaryScope(c, logger, clusterProfile, clusterSummary)
+		c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(initObjects...).WithObjects(initObjects...).Build()
 
-			for range 2 {
-				result, err := controllers.ReconcileDelete(clusterSummaryReconciler, context.TODO(), clusterSummaryScope, logger)
-				Expect(err).To(BeNil())
-				Expect(result.RequeueAfter).ToNot(BeZero())
-			}
+		logger := textlogger.NewLogger(textlogger.NewConfig())
+		dep := fakedeployer.GetClient(context.TODO(), logger, c)
+		clusterSummaryReconciler := getClusterSummaryReconciler(c, dep)
+		clusterSummaryScope := getClusterSummaryScope(c, logger, clusterProfile, clusterSummary)
 
-			Expect(controllerutil.ContainsFinalizer(clusterSummaryScope.ClusterSummary,
-				configv1beta1.ClusterSummaryFinalizer)).To(BeTrue())
-			current := &libsveltosv1beta1.ResourceSummary{}
-			Expect(testEnv.GetAPIReader().Get(context.TODO(), client.ObjectKeyFromObject(rs), current)).To(Succeed())
-			Expect(current.Finalizers).To(ConsistOf(libsveltosv1beta1.ResourceSummaryFinalizer))
+		for range 2 {
+			result, err := controllers.ReconcileDelete(clusterSummaryReconciler, context.TODO(), clusterSummaryScope, logger)
+			Expect(err).To(BeNil())
+			Expect(result.RequeueAfter).ToNot(BeZero())
+		}
 
-			removeResourceSummaryFinalizer(rs)
-			Expect(testEnv.Delete(context.TODO(), ddm)).To(Succeed())
-		})
+		Expect(controllerutil.ContainsFinalizer(clusterSummaryScope.ClusterSummary,
+			configv1beta1.ClusterSummaryFinalizer)).To(BeTrue())
+		current := &libsveltosv1beta1.ResourceSummary{}
+		Expect(testEnv.GetAPIReader().Get(context.TODO(), client.ObjectKeyFromObject(rs), current)).To(Succeed())
+		Expect(current.Finalizers).To(ConsistOf(libsveltosv1beta1.ResourceSummaryFinalizer))
+
+		removeResourceSummaryFinalizer(rs)
+	})
 
 	It("reconcileDelete removes the health monitoring resources, even when the cluster is not found", func() {
 		clusterSummary.Spec.ClusterProfileSpec.HealthMonitoring = &configv1beta1.HealthMonitoring{Enabled: true}

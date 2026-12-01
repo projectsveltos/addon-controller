@@ -500,10 +500,18 @@ func createNamespace() string {
 func createResourceSummaryWithFinalizer(clusterNamespace, clusterName string,
 	clusterType libsveltosv1beta1.ClusterType) *libsveltosv1beta1.ResourceSummary {
 
+	return createNamedResourceSummaryWithFinalizer(randomString(), clusterNamespace, clusterName, clusterType)
+}
+
+// createNamedResourceSummaryWithFinalizer is createResourceSummaryWithFinalizer with a given name:
+// in agentless mode the ResourceSummary of a ClusterSummary is named after it.
+func createNamedResourceSummaryWithFinalizer(name, clusterNamespace, clusterName string,
+	clusterType libsveltosv1beta1.ClusterType) *libsveltosv1beta1.ResourceSummary {
+
 	rs := &libsveltosv1beta1.ResourceSummary{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: clusterNamespace,
-			Name:      randomString(),
+			Name:      name,
 			Labels: map[string]string{
 				sveltos_upgrade.ClusterNameLabel: clusterName,
 				sveltos_upgrade.ClusterTypeLabel: strings.ToLower(string(clusterType)),

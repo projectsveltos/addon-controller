@@ -590,3 +590,12 @@ func IsOutdatedHelmChartExposed(chart *OutdatedHelmChart) (bool, error) {
 
 	return false, nil
 }
+
+// KeyedLock is exposed to tests with an exported Lock.
+type KeyedLock = keyedLock
+
+var NewKeyedLock = newKeyedLock
+
+func (k *keyedLock) Lock(ctx context.Context, key string) (unlock func(), err error) {
+	return k.lock(ctx, key)
+}

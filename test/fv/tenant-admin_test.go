@@ -75,7 +75,7 @@ var _ = Describe("Feature", func() {
 		namePrefix = "tenant-admin-"
 	)
 
-	// In this test, tenant is given permission to create Deployment but not to create Secret.
+	// In this test, tenant is given permission to create Deployment and to read the referenced ConfigMap but not to create Secret.
 	// When a ClusterProfile is created by this tenant, deployment will fail because of missing permissions.
 	It("Tenant created ClusterProfile: Deploy resources in the management cluster fails",
 		Label("FV", "PULLMODE", "EXTENDED"), func() {
@@ -103,8 +103,14 @@ var _ = Describe("Feature", func() {
 				Rules: []rbacv1.PolicyRule{
 					{
 						APIGroups: []string{appsGroupName},
-						Resources: []string{"deployments"},
+						Resources: []string{deploymentsResource},
 						Verbs:     []string{"*"},
+					},
+					// The ConfigMap referenced by the ClusterProfile is read as the ServiceAccount
+					{
+						APIGroups: []string{""},
+						Resources: []string{configMapsResource},
+						Verbs:     []string{getVerb},
 					},
 				},
 			}

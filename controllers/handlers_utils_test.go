@@ -267,6 +267,40 @@ var _ = Describe("HandlersUtils", func() {
 		}
 	})
 
+	It("validateClusterSummaryAdmin requires the ServiceAccount of a Profile to be in the Profile namespace", func() {
+		clusterSummary.Namespace = randomString()
+		clusterSummary.Labels[libsveltosv1beta1.ServiceAccountNameLabel] = randomString()
+		clusterSummary.Labels[libsveltosv1beta1.ServiceAccountNamespaceLabel] = randomString()
+
+		clusterSummary.OwnerReferences = []metav1.OwnerReference{
+			{
+				APIVersion: configv1beta1.GroupVersion.String(), Kind: configv1beta1.ProfileKind,
+				Name: randomString(), UID: types.UID(randomString()),
+			},
+		}
+		err := controllers.ValidateClusterSummaryAdmin(clusterSummary)
+		Expect(err).To(HaveOccurred())
+		var nonRetriableError *configv1beta1.NonRetriableError
+		Expect(errors.As(err, &nonRetriableError)).To(BeTrue())
+		Expect(err.Error()).To(ContainSubstring(clusterSummary.Namespace))
+
+		clusterSummary.Labels[libsveltosv1beta1.ServiceAccountNamespaceLabel] = clusterSummary.Namespace
+		Expect(controllers.ValidateClusterSummaryAdmin(clusterSummary)).To(Succeed())
+	})
+
+	It("validateClusterSummaryAdmin accepts a ServiceAccount of any namespace for a ClusterProfile", func() {
+		clusterSummary.Labels[libsveltosv1beta1.ServiceAccountNameLabel] = randomString()
+		clusterSummary.Labels[libsveltosv1beta1.ServiceAccountNamespaceLabel] = randomString()
+		clusterSummary.OwnerReferences = []metav1.OwnerReference{
+			{
+				APIVersion: configv1beta1.GroupVersion.String(), Kind: configv1beta1.ClusterProfileKind,
+				Name: randomString(), UID: types.UID(randomString()),
+			},
+		}
+
+		Expect(controllers.ValidateClusterSummaryAdmin(clusterSummary)).To(Succeed())
+	})
+
 	It("addClusterSummaryLabel adds label with clusterSummary name", func() {
 		role := &rbacv1.Role{
 			ObjectMeta: metav1.ObjectMeta{

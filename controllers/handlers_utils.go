@@ -786,7 +786,11 @@ func getClusterSummaryAdmin(clusterSummary *configv1beta1.ClusterSummary) (names
 // As soon as one of the labels is present, both must be set to a non empty value. An empty
 // value must never be read as "no tenant": getClusterSummaryAdmin would return an empty name
 // and every caller would then use the addon-controller own permissions instead of the ones
-// of the tenant ServiceAccount. The error returned is a NonRetriableError.
+// of the tenant ServiceAccount.
+// A Profile is namespaced: the ServiceAccount must be in the namespace of the Profile (which is
+// the namespace of its ClusterSummaries), otherwise a tenant of a namespace could act as the
+// ServiceAccount of another one.
+// The error returned is a NonRetriableError.
 func validateClusterSummaryAdmin(clusterSummary *configv1beta1.ClusterSummary) error {
 	namespace, namespaceIsSet := clusterSummary.Labels[libsveltosv1beta1.ServiceAccountNamespaceLabel]
 	name, nameIsSet := clusterSummary.Labels[libsveltosv1beta1.ServiceAccountNameLabel]
@@ -802,6 +806,29 @@ func validateClusterSummaryAdmin(clusterSummary *configv1beta1.ClusterSummary) e
 				"Got %q and %q. Remove both labels or set both. Nothing is deployed or removed until fixed",
 				libsveltosv1beta1.ServiceAccountNamespaceLabel, libsveltosv1beta1.ServiceAccountNameLabel,
 				namespace, name),
+		}
+	}
+
+	return validateProfileServiceAccountNamespace(clusterSummary, namespace, name)
+}
+
+// validateProfileServiceAccountNamespace returns a NonRetriableError if clusterSummary is owned
+// by a Profile and the ServiceAccount is not in the Profile namespace.
+func validateProfileServiceAccountNamespace(clusterSummary *configv1beta1.ClusterSummary,
+	serviceAccountNamespace, serviceAccountName string) error {
+
+	owner, err := configv1beta1.GetProfileOwnerReference(clusterSummary)
+	if err != nil || owner.Kind != configv1beta1.ProfileKind {
+		return nil
+	}
+
+	if serviceAccountNamespace != clusterSummary.Namespace {
+		return &configv1beta1.NonRetriableError{
+			Message: fmt.Sprintf("Profile %s/%s must reference a ServiceAccount in its own namespace. "+
+				"Label %s is %q, ServiceAccount is %s/%s. Set it to %q. "+
+				"Nothing is deployed or removed until fixed",
+				clusterSummary.Namespace, owner.Name, libsveltosv1beta1.ServiceAccountNamespaceLabel,
+				serviceAccountNamespace, serviceAccountNamespace, serviceAccountName, clusterSummary.Namespace),
 		}
 	}
 
@@ -965,6 +992,11 @@ func collectReferencedObjects(references []configv1beta1.PolicyRef) (local, remo
 func getReferencedObject(ctx context.Context, controlClusterClient client.Client,
 	clusterSummary *configv1beta1.ClusterSummary, reference *referencedObject,
 	logger logr.Logger) (client.Object, error) {
+
+	controlClusterClient, err := getReferenceClient(controlClusterClient, clusterSummary)
+	if err != nil {
+		return nil, err
+	}
 
 	namespace, err := libsveltostemplate.GetReferenceResourceNamespace(ctx, getManagementClusterClient(),
 		clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName, reference.Namespace,
@@ -1838,13 +1870,18 @@ func prepareSetters(ctx context.Context, clusterSummary *configv1beta1.ClusterSu
 		pullmode.WithContinueOnError(clusterSummary.Spec.ClusterProfileSpec.ContinueOnError),
 		pullmode.WithDeployedGVKs(gvks))
 
+	referenceClient, err := getReferenceClient(getManagementClusterClient(), clusterSummary)
+	if err != nil {
+		return nil, err
+	}
+
 	if includeDeployChecks {
-		preDeployCheckJobs, err := clusterops.ResolveJobChecksForPullMode(ctx, getManagementClusterClient(),
+		preDeployCheckJobs, err := clusterops.ResolveJobChecksForPullMode(ctx, referenceClient,
 			clusterSummary, clusterSummary.Spec.ClusterProfileSpec.PreDeployChecks, logger)
 		if err != nil {
 			return nil, err
 		}
-		validateHealthJobs, err := clusterops.ResolveJobChecksForPullMode(ctx, getManagementClusterClient(),
+		validateHealthJobs, err := clusterops.ResolveJobChecksForPullMode(ctx, referenceClient,
 			clusterSummary, clusterSummary.Spec.ClusterProfileSpec.ValidateHealths, logger)
 		if err != nil {
 			return nil, err
@@ -1858,12 +1895,12 @@ func prepareSetters(ctx context.Context, clusterSummary *configv1beta1.ClusterSu
 	}
 
 	if includeDeleteChecks {
-		preDeleteCheckJobs, err := clusterops.ResolveJobChecksForPullMode(ctx, getManagementClusterClient(),
+		preDeleteCheckJobs, err := clusterops.ResolveJobChecksForPullMode(ctx, referenceClient,
 			clusterSummary, clusterSummary.Spec.ClusterProfileSpec.PreDeleteChecks, logger)
 		if err != nil {
 			return nil, err
 		}
-		postDeleteCheckJobs, err := clusterops.ResolveJobChecksForPullMode(ctx, getManagementClusterClient(),
+		postDeleteCheckJobs, err := clusterops.ResolveJobChecksForPullMode(ctx, referenceClient,
 			clusterSummary, clusterSummary.Spec.ClusterProfileSpec.PostDeleteChecks, logger)
 		if err != nil {
 			return nil, err
@@ -2035,6 +2072,11 @@ func getPatchesFromContent(ctx context.Context, c client.Client, clusterSummary 
 func getValuesFrom(ctx context.Context, c client.Client, clusterSummary *configv1beta1.ClusterSummary,
 	valuesFrom []configv1beta1.ValueFrom, logger logr.Logger) (valuesToInstantiate, valuesToUse []string, err error) {
 
+	c, err = getReferenceClient(c, clusterSummary)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	valuesToInstantiate = []string{}
 	valuesToUse = []string{}
 	for i := range valuesFrom {
@@ -2123,6 +2165,11 @@ func validatePreDeployChecks(ctx context.Context, c client.Client, clusterSummar
 		return err
 	}
 
-	return clusterops.ValidateHealthPolicies(ctx, c, clusterSummary, getSveltosNamespace(), remoteRestConfig,
+	referenceClient, err := getReferenceClient(c, clusterSummary)
+	if err != nil {
+		return err
+	}
+
+	return clusterops.ValidateHealthPolicies(ctx, referenceClient, clusterSummary, getSveltosNamespace(), remoteRestConfig,
 		clusterSummary.Spec.ClusterProfileSpec.PreDeployChecks, featureID, false, logger)
 }

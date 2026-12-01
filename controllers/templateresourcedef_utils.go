@@ -97,7 +97,7 @@ func fetchTemplateResourceRefs(ctx context.Context, clusterSummary *configv1beta
 		return nil, nil
 	}
 
-	restConfig := getManagementClusterConfig()
+	restConfig := getReferenceConfig(clusterSummary)
 
 	result := make(map[string]*unstructured.Unstructured)
 	for i := range clusterSummary.Spec.ClusterProfileSpec.TemplateResourceRefs {

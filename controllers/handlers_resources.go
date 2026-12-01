@@ -201,7 +201,12 @@ func postProcessDeployedResources(ctx context.Context, remoteRestConfig *rest.Co
 		return err
 	}
 
-	return clusterops.ValidateHealthPolicies(ctx, c, clusterSummary, getSveltosNamespace(), remoteRestConfig,
+	referenceClient, err := getReferenceClient(c, clusterSummary)
+	if err != nil {
+		return err
+	}
+
+	return clusterops.ValidateHealthPolicies(ctx, referenceClient, clusterSummary, getSveltosNamespace(), remoteRestConfig,
 		clusterSummary.Spec.ClusterProfileSpec.ValidateHealths, libsveltosv1beta1.FeatureResources, false, logger)
 }
 
@@ -555,6 +560,11 @@ func resourcesHash(ctx context.Context, c client.Client, clusterSummary *configv
 		return nil, err
 	}
 
+	c, err = getReferenceClient(c, clusterSummary)
+	if err != nil {
+		return nil, err
+	}
+
 	sortedPolicyRefs := getSortedPolicyRefs(clusterSummary.Spec.ClusterProfileSpec.PolicyRefs)
 	raw, err := json.Marshal(sortedPolicyRefs)
 	if err != nil {
@@ -655,10 +665,15 @@ func urlPolicyRefsHash(ctx context.Context, clusterSummary *configv1beta1.Cluste
 			// Ignore template instantiation error (deployment reports it)
 			continue
 		}
+		secretReader, err := getReferenceClient(getManagementClusterClient(), clusterSummary)
+		if err != nil {
+			return "", err
+		}
 		opts := remoteFetchOptions{
 			secretRef:             ref.RemoteURL.SecretRef,
 			insecureSkipTLSVerify: ref.RemoteURL.InsecureSkipTLSVerify,
 			plainHTTP:             ref.RemoteURL.PlainHTTP,
+			secretReader:          secretReader,
 		}
 		body, err := fetchContent(ctx, instantiatedURL, opts,
 			clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,

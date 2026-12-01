@@ -75,6 +75,7 @@ func getClusterProfile(namePrefix string, clusterLabels map[string]string) *conf
 	return clusterProfile
 }
 
+//nolint:unparam // namespace is a parameter on purpose, callers happen to use the default one today
 func getProfile(namespace, namePrefix string, clusterLabels map[string]string) *configv1beta1.Profile {
 	profile := &configv1beta1.Profile{
 		ObjectMeta: metav1.ObjectMeta{

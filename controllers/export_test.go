@@ -142,6 +142,9 @@ var (
 	DeployContentOfSecret                = deployContentOfSecret
 	DeployContent                        = deployContent
 	GetClusterSummaryAdmin               = getClusterSummaryAdmin
+	GetReferenceClient                   = getReferenceClient
+	GetReferencedObject                  = getReferencedObject
+	GetValuesFrom                        = getValuesFrom
 	ValidateClusterSummaryAdmin          = validateClusterSummaryAdmin
 	CollectContent                       = collectContent
 	CollectReferencedObjects             = collectReferencedObjects

@@ -838,3 +838,81 @@ func getClusterRef(cluster client.Object) *corev1.ObjectReference {
 		Kind:       kind,
 	}
 }
+
+var _ = Describe("removeOwnResourceSummary", func() {
+	var clusterNamespace, clusterName string
+	const clusterType = libsveltosv1beta1.ClusterTypeSveltos
+
+	BeforeEach(func() {
+		clusterNamespace, clusterName = randomString(), randomString()
+		Expect(testEnv.Create(context.TODO(), &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{Name: clusterNamespace},
+		})).To(Succeed())
+		controllers.SetAgentInMgmtCluster(true)
+	})
+
+	AfterEach(func() {
+		controllers.SetAgentInMgmtCluster(false)
+	})
+
+	newClusterSummary := func() *configv1beta1.ClusterSummary {
+		return &configv1beta1.ClusterSummary{
+			ObjectMeta: metav1.ObjectMeta{Name: randomString(), Namespace: clusterNamespace},
+			Spec: configv1beta1.ClusterSummarySpec{
+				ClusterNamespace: clusterNamespace,
+				ClusterName:      clusterName,
+				ClusterType:      clusterType,
+			},
+		}
+	}
+
+	resourceSummaryExists := func(rs *libsveltosv1beta1.ResourceSummary) bool {
+		err := testEnv.GetAPIReader().Get(context.TODO(), client.ObjectKeyFromObject(rs),
+			&libsveltosv1beta1.ResourceSummary{})
+		return !apierrors.IsNotFound(err)
+	}
+
+	It("releases the finalizer and deletes the ResourceSummary of the ClusterSummary", func() {
+		clusterSummary := newClusterSummary()
+		rs := createNamedResourceSummaryWithFinalizer(clusterSummary.Name, clusterNamespace, clusterName, clusterType)
+
+		logger := textlogger.NewLogger(textlogger.NewConfig())
+		Expect(controllers.RemoveOwnResourceSummary(context.TODO(), clusterSummary, logger)).To(Succeed())
+
+		Eventually(func() bool { return resourceSummaryExists(rs) }, timeout, pollingInterval).Should(BeFalse())
+	})
+
+	It("does not touch the ResourceSummaries of other ClusterSummaries of the same cluster", func() {
+		clusterSummary := newClusterSummary()
+		createNamedResourceSummaryWithFinalizer(clusterSummary.Name, clusterNamespace, clusterName, clusterType)
+		other := createNamedResourceSummaryWithFinalizer(randomString(), clusterNamespace, clusterName, clusterType)
+
+		logger := textlogger.NewLogger(textlogger.NewConfig())
+		Expect(controllers.RemoveOwnResourceSummary(context.TODO(), clusterSummary, logger)).To(Succeed())
+
+		current := &libsveltosv1beta1.ResourceSummary{}
+		Expect(testEnv.GetAPIReader().Get(context.TODO(), client.ObjectKeyFromObject(other), current)).To(Succeed())
+		Expect(current.DeletionTimestamp.IsZero()).To(BeTrue())
+		Expect(current.Finalizers).To(ConsistOf(libsveltosv1beta1.ResourceSummaryFinalizer))
+
+		removeResourceSummaryFinalizer(other)
+		Expect(testEnv.Delete(context.TODO(), other)).To(Succeed())
+	})
+
+	It("succeeds when the ClusterSummary has no ResourceSummary", func() {
+		logger := textlogger.NewLogger(textlogger.NewConfig())
+		Expect(controllers.RemoveOwnResourceSummary(context.TODO(), newClusterSummary(), logger)).To(Succeed())
+	})
+
+	It("removes a ResourceSummary already being deleted", func() {
+		clusterSummary := newClusterSummary()
+		rs := createNamedResourceSummaryWithFinalizer(clusterSummary.Name, clusterNamespace, clusterName, clusterType)
+		Expect(testEnv.Delete(context.TODO(), rs)).To(Succeed())
+		Expect(resourceSummaryExists(rs)).To(BeTrue())
+
+		logger := textlogger.NewLogger(textlogger.NewConfig())
+		Expect(controllers.RemoveOwnResourceSummary(context.TODO(), clusterSummary, logger)).To(Succeed())
+
+		Eventually(func() bool { return resourceSummaryExists(rs) }, timeout, pollingInterval).Should(BeFalse())
+	})
+})

@@ -254,6 +254,33 @@ var _ = Describe("ResourceSummary Deployer", func() {
 		Expect(listDriftDetectionManagers(lbls)).To(BeEmpty())
 	})
 
+	It("removeDuplicateDriftDetectionManagers logs only the duplicates it deleted", func() {
+		clusterNamespace, clusterName := randomString(), randomString()
+		lbls := controllers.GetDriftDetectionManagerLabels(clusterNamespace, clusterName,
+			libsveltosv1beta1.ClusterTypeSveltos)
+		namespace := controllers.GetDriftDetectionNamespaceInMgmtCluster(sveltosNamespace)
+
+		existing := "existing-" + randomString()
+		createDriftDetectionManager(lbls, existing)
+		// Already deleted by another caller racing on the same duplicates.
+		alreadyDeleted := "deleted-" + randomString()
+
+		duplicates := []appsv1.Deployment{
+			{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: alreadyDeleted}},
+			{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: existing}},
+		}
+
+		var output strings.Builder
+		capturingLogger := textlogger.NewLogger(textlogger.NewConfig(textlogger.Output(&output)))
+
+		Expect(controllers.RemoveDuplicateDriftDetectionManagers(context.TODO(), testEnv.Config, duplicates,
+			"kept", capturingLogger)).To(Succeed())
+
+		Expect(listDriftDetectionManagers(lbls)).To(BeEmpty())
+		Expect(output.String()).To(ContainSubstring("deleted duplicate drift-detection-manager " + existing))
+		Expect(output.String()).ToNot(ContainSubstring(alreadyDeleted))
+	})
+
 	It("deployDriftDetectionManagerInManagementCluster passes --watch-namespaces through when configured", func() {
 		clusterNamespace := randomString()
 		clusterName := randomString()
@@ -542,46 +569,6 @@ spec:
         - --watch-namespaces=
         command:
         - /manager`
-
-var _ = Describe("isDriftDetectionManagerGone", func() {
-	var clusterNamespace, clusterName string
-	const clusterType = libsveltosv1beta1.ClusterTypeSveltos
-
-	BeforeEach(func() {
-		clusterNamespace, clusterName = randomString(), randomString()
-		controllers.SetAgentInMgmtCluster(true)
-		controllers.SetAgentClustersPerInstance(1)
-	})
-
-	AfterEach(func() {
-		controllers.SetAgentClustersPerInstance(0)
-		controllers.SetAgentInMgmtCluster(false)
-	})
-
-	isGone := func() bool {
-		gone, err := controllers.IsDriftDetectionManagerGone(context.TODO(), clusterNamespace, clusterName, clusterType)
-		Expect(err).To(BeNil())
-		return gone
-	}
-
-	It("returns true only while the cluster has no drift-detection-manager", func() {
-		Expect(isGone()).To(BeTrue())
-
-		createDriftDetectionManager(controllers.GetDriftDetectionManagerLabels(clusterNamespace, clusterName, clusterType),
-			randomString())
-		Expect(isGone()).To(BeFalse())
-	})
-
-	It("returns false when drift-detection-manager runs in the managed cluster", func() {
-		controllers.SetAgentInMgmtCluster(false)
-		Expect(isGone()).To(BeFalse())
-	})
-
-	It("returns false when a drift-detection-manager serves several clusters", func() {
-		controllers.SetAgentClustersPerInstance(2)
-		Expect(isGone()).To(BeFalse())
-	})
-})
 
 var _ = Describe("prepareDriftDetectionManagerYAML", func() {
 	It("leaves the watch-namespaces flag empty when watchNamespaces is nil", func() {

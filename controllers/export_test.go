@@ -307,10 +307,11 @@ var (
 )
 
 var (
-	DeplAssociatedClusterExist  = deplAssociatedClusterExist
-	RemoveStaleResourceSummary  = removeStaleResourceSummary
-	IsDriftDetectionManagerGone = isDriftDetectionManagerGone
-	RemoveDuplicates            = removeDuplicates
+	DeplAssociatedClusterExist            = deplAssociatedClusterExist
+	RemoveStaleResourceSummary            = removeStaleResourceSummary
+	RemoveOwnResourceSummary              = removeOwnResourceSummary
+	RemoveDuplicateDriftDetectionManagers = removeDuplicateDriftDetectionManagers
+	RemoveDuplicates                      = removeDuplicates
 )
 
 var (

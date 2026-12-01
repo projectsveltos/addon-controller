@@ -633,6 +633,73 @@ var _ = Describe("Profile: Reconciler", func() {
 		Expect(reflect.DeepEqual(clusterSummaryList.Items[0].Spec.ClusterProfileSpec, clusterProfile.Spec)).To(BeTrue())
 	})
 
+	It("UpdateClusterSummary keeps the tenant labels in sync with the ClusterProfile, removal included", func() {
+		sveltosCluster := &libsveltosv1beta1.SveltosCluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      randomString(),
+				Namespace: randomString(),
+				Labels:    matchingCluster.Labels,
+			},
+		}
+		clusterRef := &corev1.ObjectReference{
+			Namespace: sveltosCluster.Namespace, Name: sveltosCluster.Name,
+			Kind: libsveltosv1beta1.SveltosClusterKind, APIVersion: libsveltosv1beta1.GroupVersion.String()}
+
+		clusterProfile.Spec.SyncMode = configv1beta1.SyncModeContinuous
+		clusterSummary := &configv1beta1.ClusterSummary{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      clusterops.GetClusterSummaryName(configv1beta1.ClusterProfileKind, clusterProfile.Name, sveltosCluster.Name, false),
+				Namespace: sveltosCluster.Namespace,
+			},
+			Spec: configv1beta1.ClusterSummarySpec{
+				ClusterNamespace:   sveltosCluster.Namespace,
+				ClusterName:        sveltosCluster.Name,
+				ClusterType:        libsveltosv1beta1.ClusterTypeSveltos,
+				ClusterProfileSpec: clusterProfile.Spec,
+			},
+		}
+		addLabelsToClusterSummary(clusterSummary, clusterProfile.Name, sveltosCluster.Name, libsveltosv1beta1.ClusterTypeSveltos)
+		// Wrong identity, set to an empty value
+		clusterSummary.Labels[libsveltosv1beta1.ServiceAccountNameLabel] = ""
+		clusterSummary.Labels[libsveltosv1beta1.ServiceAccountNamespaceLabel] = randomString()
+
+		initObjects := []client.Object{clusterProfile, sveltosCluster, clusterSummary}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(initObjects...).WithObjects(initObjects...).Build()
+
+		update := func() *configv1beta1.ClusterSummary {
+			profileScope, err := scope.NewProfileScope(scope.ProfileScopeParams{
+				Client:         c,
+				Logger:         logger,
+				Profile:        clusterProfile,
+				ControllerName: testControllerNameProfile,
+			})
+			Expect(err).To(BeNil())
+
+			current := &configv1beta1.ClusterSummary{}
+			Expect(c.Get(context.TODO(), client.ObjectKeyFromObject(clusterSummary), current)).To(Succeed())
+			_, err = controllers.UpdateClusterSummary(context.TODO(), c, profileScope, current, clusterRef)
+			Expect(err).To(BeNil())
+
+			Expect(c.Get(context.TODO(), client.ObjectKeyFromObject(clusterSummary), current)).To(Succeed())
+			return current
+		}
+
+		// Only the labels differ: spec and annotations are the same. The correct identity is propagated
+		clusterProfile.Labels = map[string]string{
+			libsveltosv1beta1.ServiceAccountNameLabel:      "tenant-sa",
+			libsveltosv1beta1.ServiceAccountNamespaceLabel: "tenant-ns",
+		}
+		current := update()
+		Expect(current.Labels).To(HaveKeyWithValue(libsveltosv1beta1.ServiceAccountNameLabel, "tenant-sa"))
+		Expect(current.Labels).To(HaveKeyWithValue(libsveltosv1beta1.ServiceAccountNamespaceLabel, "tenant-ns"))
+
+		// The labels are removed from the ClusterProfile: they are removed from the ClusterSummary as well
+		clusterProfile.Labels = nil
+		current = update()
+		Expect(current.Labels).ToNot(HaveKey(libsveltosv1beta1.ServiceAccountNameLabel))
+		Expect(current.Labels).ToNot(HaveKey(libsveltosv1beta1.ServiceAccountNamespaceLabel))
+	})
+
 	It("UpdateClusterSummary preserves redeploy annotation set on ClusterSummary unless ClusterProfile sets it", func() {
 		sveltosCluster := &libsveltosv1beta1.SveltosCluster{
 			ObjectMeta: metav1.ObjectMeta{

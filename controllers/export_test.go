@@ -142,6 +142,7 @@ var (
 	DeployContentOfSecret                = deployContentOfSecret
 	DeployContent                        = deployContent
 	GetClusterSummaryAdmin               = getClusterSummaryAdmin
+	ValidateClusterSummaryAdmin          = validateClusterSummaryAdmin
 	CollectContent                       = collectContent
 	CollectReferencedObjects             = collectReferencedObjects
 	PartitionCRDsFirst                   = partitionCRDsFirst

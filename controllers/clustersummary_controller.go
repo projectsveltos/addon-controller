@@ -271,6 +271,29 @@ func (r *ClusterSummaryReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	return r.reconcileNormal(ctx, clusterSummaryScope, logger)
 }
 
+// blockOnInvalidTenantIdentity returns true, after setting the failure message, when the tenant
+// identity carried by the ClusterSummary labels is invalid. It is checked both when the
+// ClusterSummary is deployed and when it is deleted: with an invalid identity, deploy and cleanup would
+// run with the addon-controller own permissions. Something might already be deployed: do not
+// guess. Nothing is done and the finalizer is kept, so the user can decide how to fix the labels
+// on the ClusterProfile (remove them or set the correct ones).
+// The error is non retriable: there is no requeue. A change of the tenant labels on the
+// ClusterSummary, which the profile reconciler propagates, reconciles the ClusterSummary again
+// (see ClusterSummaryPredicate).
+func (r *ClusterSummaryReconciler) blockOnInvalidTenantIdentity(clusterSummary *configv1beta1.ClusterSummary,
+	logger logr.Logger) bool {
+
+	err := validateClusterSummaryAdmin(clusterSummary)
+	if err == nil {
+		return false
+	}
+
+	msg := err.Error()
+	logger.Error(err, msg)
+	clusterSummary.Status.FailureMessage = &msg
+	return true
+}
+
 // checkClusterHealth checks if the cluster is ready and the agent is healthy.
 // Returns (proceed, result, error)
 func (r *ClusterSummaryReconciler) checkClusterHealth(ctx context.Context,
@@ -334,6 +357,10 @@ func (r *ClusterSummaryReconciler) reconcileDelete(
 ) (reconcile.Result, error) {
 
 	logger.V(logs.LogDebug).Info("Reconciling ClusterSummary delete")
+
+	if r.blockOnInvalidTenantIdentity(clusterSummaryScope.ClusterSummary, logger) {
+		return reconcile.Result{}, nil
+	}
 
 	r.updateDeletedInstancs(clusterSummaryScope)
 
@@ -515,6 +542,10 @@ func (r *ClusterSummaryReconciler) reconcileNormal(ctx context.Context,
 	clusterSummaryScope *scope.ClusterSummaryScope, logger logr.Logger) (reconcile.Result, error) {
 
 	logger.V(logs.LogDebug).Info("Reconciling ClusterSummary")
+
+	if r.blockOnInvalidTenantIdentity(clusterSummaryScope.ClusterSummary, logger) {
+		return reconcile.Result{}, nil
+	}
 
 	if !controllerutil.ContainsFinalizer(clusterSummaryScope.ClusterSummary, configv1beta1.ClusterSummaryFinalizer) {
 		if err := r.addFinalizer(ctx, clusterSummaryScope); err != nil {

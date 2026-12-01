@@ -781,6 +781,33 @@ func getClusterSummaryAdmin(clusterSummary *configv1beta1.ClusterSummary) (names
 	return
 }
 
+// validateClusterSummaryAdmin verifies the tenant identity carried by the ClusterSummary labels.
+// A ClusterSummary with none of the labels is a platform admin one: nothing is impersonated.
+// As soon as one of the labels is present, both must be set to a non empty value. An empty
+// value must never be read as "no tenant": getClusterSummaryAdmin would return an empty name
+// and every caller would then use the addon-controller own permissions instead of the ones
+// of the tenant ServiceAccount. The error returned is a NonRetriableError.
+func validateClusterSummaryAdmin(clusterSummary *configv1beta1.ClusterSummary) error {
+	namespace, namespaceIsSet := clusterSummary.Labels[libsveltosv1beta1.ServiceAccountNamespaceLabel]
+	name, nameIsSet := clusterSummary.Labels[libsveltosv1beta1.ServiceAccountNameLabel]
+
+	if !namespaceIsSet && !nameIsSet {
+		return nil
+	}
+
+	if namespace == "" || name == "" {
+		// Nothing changes until the labels on the ClusterProfile/Profile are fixed: not worth retrying
+		return &configv1beta1.NonRetriableError{
+			Message: fmt.Sprintf("labels %s and %s must both be set to a non empty value. "+
+				"Got %q and %q. Remove both labels or set both. Nothing is deployed or removed until fixed",
+				libsveltosv1beta1.ServiceAccountNamespaceLabel, libsveltosv1beta1.ServiceAccountNameLabel,
+				namespace, name),
+		}
+	}
+
+	return nil
+}
+
 // getClusterSummaryAndClusterClient gets ClusterSummary and the client to access the associated
 // CAPI/Sveltos Cluster.
 // Returns an err if ClusterSummary or associated CAPI Cluster are marked for deletion, or if an

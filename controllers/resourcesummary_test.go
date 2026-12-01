@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -279,6 +280,43 @@ var _ = Describe("ResourceSummary Deployer", func() {
 		Expect(listDriftDetectionManagers(lbls)).To(BeEmpty())
 		Expect(output.String()).To(ContainSubstring("deleted duplicate drift-detection-manager " + existing))
 		Expect(output.String()).ToNot(ContainSubstring(alreadyDeleted))
+	})
+
+	It("deployDriftDetectionManagerInManagementCluster creates a single drift-detection-manager "+
+		"when called concurrently for the same cluster", func() {
+
+		clusterNamespace := randomString()
+		clusterName := randomString()
+		clusterType := libsveltosv1beta1.ClusterTypeSveltos
+		lbls := controllers.GetDriftDetectionManagerLabels(clusterNamespace, clusterName, clusterType)
+
+		// Every ClusterSummary of a cluster deploys the drift-detection-manager from its own worker.
+		const callers = 10
+		start := make(chan struct{})
+		errs := make(chan error, callers)
+		var wg sync.WaitGroup
+		for range callers {
+			wg.Add(1)
+			go func() {
+				defer GinkgoRecover()
+				defer wg.Done()
+				<-start
+				errs <- controllers.DeployDriftDetectionManagerInManagementCluster(context.TODO(), testEnv.Config,
+					clusterNamespace, clusterName, "", clusterType, nil, nil,
+					textlogger.NewLogger(textlogger.NewConfig()))
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+
+		for err := range errs {
+			Expect(err).To(BeNil())
+		}
+		Expect(listDriftDetectionManagers(lbls)).To(HaveLen(1))
+
+		Expect(controllers.RemoveDriftDetectionManagerFromManagementCluster(context.TODO(), clusterNamespace, clusterName,
+			clusterType, textlogger.NewLogger(textlogger.NewConfig()))).To(Succeed())
 	})
 
 	It("deployDriftDetectionManagerInManagementCluster passes --watch-namespaces through when configured", func() {
@@ -569,6 +607,57 @@ spec:
         - --watch-namespaces=
         command:
         - /manager`
+
+var _ = Describe("keyedLock", func() {
+	It("makes a second caller of the same key wait until the first one unlocks", func() {
+		l := controllers.NewKeyedLock()
+		key := randomString()
+
+		unlock, err := l.Lock(context.TODO(), key)
+		Expect(err).To(BeNil())
+
+		acquired := make(chan struct{})
+		go func() {
+			defer GinkgoRecover()
+			unlockSecond, err := l.Lock(context.TODO(), key)
+			Expect(err).To(BeNil())
+			close(acquired)
+			unlockSecond()
+		}()
+
+		Consistently(acquired, time.Second, 100*time.Millisecond).ShouldNot(BeClosed())
+		unlock()
+		Eventually(acquired, timeout, pollingInterval).Should(BeClosed())
+	})
+
+	It("does not make callers of different keys wait for each other", func() {
+		l := controllers.NewKeyedLock()
+
+		unlock, err := l.Lock(context.TODO(), randomString())
+		Expect(err).To(BeNil())
+		defer unlock()
+
+		ctx, cancel := context.WithTimeout(context.TODO(), timeout)
+		defer cancel()
+		unlockOther, err := l.Lock(ctx, randomString())
+		Expect(err).To(BeNil())
+		unlockOther()
+	})
+
+	It("stops waiting when the context is done", func() {
+		l := controllers.NewKeyedLock()
+		key := randomString()
+
+		unlock, err := l.Lock(context.TODO(), key)
+		Expect(err).To(BeNil())
+		defer unlock()
+
+		ctx, cancel := context.WithTimeout(context.TODO(), 200*time.Millisecond)
+		defer cancel()
+		_, err = l.Lock(ctx, key)
+		Expect(err).To(MatchError(context.DeadlineExceeded))
+	})
+})
 
 var _ = Describe("prepareDriftDetectionManagerYAML", func() {
 	It("leaves the watch-namespaces flag empty when watchNamespaces is nil", func() {

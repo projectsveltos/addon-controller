@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
@@ -417,16 +418,81 @@ func deployDriftDetectionManagerInManagementCluster(ctx context.Context, restCon
 	// for this cluster.
 	lbls := getDriftDetectionManagerLabels(clusterNamespace, clusterName, clusterType)
 
-	name, err := getDriftDetectionManagerDeploymentName(ctx, restConfig, lbls, logger)
+	name, found, err := findDriftDetectionManagerDeployment(ctx, restConfig, lbls, logger)
 	if err != nil {
 		logger.V(logs.LogInfo).Info(
 			fmt.Sprintf("failed to get name for drift-detection-manager deployment: %v", err))
 		return err
 	}
 
+	if !found {
+		// Every ClusterSummary of the cluster deploys the drift-detection-manager from its own worker. Creating
+		// one takes a while: without the lock each worker would find none and create its own, and nothing
+		// removes the extra ones afterwards.
+		unlock, err := driftDetectionManagerCreationLocks.lock(ctx,
+			getDriftDetectionManagerLockKey(clusterNamespace, clusterName, clusterType))
+		if err != nil {
+			return err
+		}
+		defer unlock()
+
+		// Another worker may have created it while this one was waiting.
+		name, found, err = findDriftDetectionManagerDeployment(ctx, restConfig, lbls, logger)
+		if err != nil {
+			logger.V(logs.LogInfo).Info(
+				fmt.Sprintf("failed to get name for drift-detection-manager deployment: %v", err))
+			return err
+		}
+		if !found {
+			name = newDriftDetectionManagerDeploymentName()
+		}
+	}
+
 	driftDetectionManagerYAML = strings.ReplaceAll(driftDetectionManagerYAML, "$NAME", name)
 	return deployDriftDetectionManagerResources(ctx, restConfig, clusterNamespace, clusterName, "", "",
 		driftDetectionManagerYAML, lbls, patches, logger)
+}
+
+var (
+	// driftDetectionManagerCreationLocks serializes, per cluster, finding or creating its drift-detection-manager.
+	// All ClusterSummaries of a cluster are reconciled by the same addon-controller instance, so a lock held in
+	// memory is enough.
+	driftDetectionManagerCreationLocks = newKeyedLock()
+)
+
+func getDriftDetectionManagerLockKey(clusterNamespace, clusterName string,
+	clusterType libsveltosv1beta1.ClusterType) string {
+
+	return fmt.Sprintf("%s/%s/%s", clusterType, clusterNamespace, clusterName)
+}
+
+// keyedLock is a set of locks identified by a key. Unlike sync.Mutex, waiting for a lock gives up when the
+// context is done.
+type keyedLock struct {
+	mu    sync.Mutex
+	locks map[string]chan struct{}
+}
+
+func newKeyedLock() *keyedLock {
+	return &keyedLock{locks: map[string]chan struct{}{}}
+}
+
+// lock waits for the lock of key. The returned function releases it.
+func (k *keyedLock) lock(ctx context.Context, key string) (unlock func(), err error) {
+	k.mu.Lock()
+	l, ok := k.locks[key]
+	if !ok {
+		l = make(chan struct{}, 1)
+		k.locks[key] = l
+	}
+	k.mu.Unlock()
+
+	select {
+	case l <- struct{}{}:
+		return func() { <-l }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // deployDriftDetectionManagerResources handles drift-detection-component deployment.
@@ -612,9 +678,31 @@ func listDriftDetectionManagerDeployments(ctx context.Context, restConfig *rest.
 func getDriftDetectionManagerDeploymentName(ctx context.Context, restConfig *rest.Config,
 	lbls map[string]string, logger logr.Logger) (string, error) {
 
-	deployments, err := listDriftDetectionManagerDeployments(ctx, restConfig, lbls)
+	name, found, err := findDriftDetectionManagerDeployment(ctx, restConfig, lbls, logger)
 	if err != nil {
 		return "", err
+	}
+	if !found {
+		return newDriftDetectionManagerDeploymentName(), nil
+	}
+
+	return name, nil
+}
+
+func newDriftDetectionManagerDeploymentName() string {
+	const nameLength = 20
+	return "drift-detection-" + randutils.RandomString(nameLength)
+}
+
+// findDriftDetectionManagerDeployment returns the name of the drift-detection-manager Deployment started in
+// the management cluster for the cluster matching lbls. found is false if there is none.
+// If there are several, all but the oldest are removed.
+func findDriftDetectionManagerDeployment(ctx context.Context, restConfig *rest.Config,
+	lbls map[string]string, logger logr.Logger) (name string, found bool, err error) {
+
+	deployments, err := listDriftDetectionManagerDeployments(ctx, restConfig, lbls)
+	if err != nil {
+		return "", false, err
 	}
 
 	// A Deployment being deleted is going away: keeping it would leave the cluster with none.
@@ -623,14 +711,12 @@ func getDriftDetectionManagerDeploymentName(ctx context.Context, restConfig *res
 	})
 
 	if len(deployments) == 0 {
-		const nameLength = 20
-		return "drift-detection-" + randutils.RandomString(nameLength), nil
+		return "", false, nil
 	}
 
-	// Every ClusterSummary of the cluster deploys the drift-detection-manager from its own worker, so
-	// concurrent deploys can each create one. Keep exactly one, as the ResourceSummaries it already
-	// put a finalizer on need it to release them. Oldest first, then by name, so that every caller
-	// keeps the same one.
+	// Concurrent deploys, from several addon-controller instances for example, can each create one.
+	// Keep exactly one, as the ResourceSummaries it already put a finalizer on need it to release them.
+	// Oldest first, then by name, so that every caller keeps the same one.
 	slices.SortFunc(deployments, func(a, b appsv1.Deployment) int {
 		return cmp.Or(a.CreationTimestamp.Compare(b.CreationTimestamp.Time), cmp.Compare(a.Name, b.Name))
 	})
@@ -638,11 +724,11 @@ func getDriftDetectionManagerDeploymentName(ctx context.Context, restConfig *res
 	kept := deployments[0].Name
 	if len(deployments) > 1 {
 		if err := removeDuplicateDriftDetectionManagers(ctx, restConfig, deployments[1:], kept, logger); err != nil {
-			return "", err
+			return "", false, err
 		}
 	}
 
-	return kept, nil
+	return kept, true, nil
 }
 
 // removeDuplicateDriftDetectionManagers deletes duplicates on a best-effort basis: failing would fail

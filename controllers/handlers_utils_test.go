@@ -18,6 +18,7 @@ package controllers_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -229,6 +230,75 @@ var _ = Describe("HandlersUtils", func() {
 		saNamespace, saName := controllers.GetClusterSummaryAdmin(clusterSummary)
 		Expect(saNamespace).To(Equal(adminNamespace))
 		Expect(saName).To(Equal(adminName))
+	})
+
+	It("validateClusterSummaryAdmin accepts no tenant labels or both labels set", func() {
+		Expect(controllers.ValidateClusterSummaryAdmin(clusterSummary)).To(Succeed())
+
+		clusterSummary.Labels[libsveltosv1beta1.ServiceAccountNameLabel] = randomString()
+		clusterSummary.Labels[libsveltosv1beta1.ServiceAccountNamespaceLabel] = randomString()
+		Expect(controllers.ValidateClusterSummaryAdmin(clusterSummary)).To(Succeed())
+	})
+
+	It("validateClusterSummaryAdmin rejects a tenant label that is empty or alone", func() {
+		nameLabel := libsveltosv1beta1.ServiceAccountNameLabel
+		namespaceLabel := libsveltosv1beta1.ServiceAccountNamespaceLabel
+
+		for _, labels := range []map[string]string{
+			{nameLabel: "", namespaceLabel: ""},
+			{nameLabel: "", namespaceLabel: randomString()},
+			{nameLabel: randomString(), namespaceLabel: ""},
+			{nameLabel: ""},
+			{namespaceLabel: ""},
+			{nameLabel: randomString()},
+			{namespaceLabel: randomString()},
+		} {
+			delete(clusterSummary.Labels, nameLabel)
+			delete(clusterSummary.Labels, namespaceLabel)
+			for k, v := range labels {
+				clusterSummary.Labels[k] = v
+			}
+			err := controllers.ValidateClusterSummaryAdmin(clusterSummary)
+			Expect(err).To(HaveOccurred(), fmt.Sprintf("labels: %v", labels))
+			var nonRetriableError *configv1beta1.NonRetriableError
+			Expect(errors.As(err, &nonRetriableError)).To(BeTrue(), fmt.Sprintf("labels: %v", labels))
+			Expect(err.Error()).To(ContainSubstring(nameLabel))
+			Expect(err.Error()).To(ContainSubstring(namespaceLabel))
+		}
+	})
+
+	It("validateClusterSummaryAdmin requires the ServiceAccount of a Profile to be in the Profile namespace", func() {
+		clusterSummary.Namespace = randomString()
+		clusterSummary.Labels[libsveltosv1beta1.ServiceAccountNameLabel] = randomString()
+		clusterSummary.Labels[libsveltosv1beta1.ServiceAccountNamespaceLabel] = randomString()
+
+		clusterSummary.OwnerReferences = []metav1.OwnerReference{
+			{
+				APIVersion: configv1beta1.GroupVersion.String(), Kind: configv1beta1.ProfileKind,
+				Name: randomString(), UID: types.UID(randomString()),
+			},
+		}
+		err := controllers.ValidateClusterSummaryAdmin(clusterSummary)
+		Expect(err).To(HaveOccurred())
+		var nonRetriableError *configv1beta1.NonRetriableError
+		Expect(errors.As(err, &nonRetriableError)).To(BeTrue())
+		Expect(err.Error()).To(ContainSubstring(clusterSummary.Namespace))
+
+		clusterSummary.Labels[libsveltosv1beta1.ServiceAccountNamespaceLabel] = clusterSummary.Namespace
+		Expect(controllers.ValidateClusterSummaryAdmin(clusterSummary)).To(Succeed())
+	})
+
+	It("validateClusterSummaryAdmin accepts a ServiceAccount of any namespace for a ClusterProfile", func() {
+		clusterSummary.Labels[libsveltosv1beta1.ServiceAccountNameLabel] = randomString()
+		clusterSummary.Labels[libsveltosv1beta1.ServiceAccountNamespaceLabel] = randomString()
+		clusterSummary.OwnerReferences = []metav1.OwnerReference{
+			{
+				APIVersion: configv1beta1.GroupVersion.String(), Kind: configv1beta1.ClusterProfileKind,
+				Name: randomString(), UID: types.UID(randomString()),
+			},
+		}
+
+		Expect(controllers.ValidateClusterSummaryAdmin(clusterSummary)).To(Succeed())
 	})
 
 	It("addClusterSummaryLabel adds label with clusterSummary name", func() {

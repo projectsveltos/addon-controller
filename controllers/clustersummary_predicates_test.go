@@ -385,6 +385,42 @@ var _ = Describe("Clustersummary Predicates: ClusterSummaryPredicate", func() {
 		Expect(result).To(BeFalse())
 	})
 
+	It("Update returns false when a label unrelated to the tenant identity changes", func() {
+		clusterSummaryPredicate := controllers.ClusterSummaryPredicate{Logger: logger}
+
+		oldClusterSummary := clusterSummary.DeepCopy()
+		clusterSummary.Labels = map[string]string{randomString(): randomString()}
+
+		e := event.UpdateEvent{ObjectNew: clusterSummary, ObjectOld: oldClusterSummary}
+		Expect(clusterSummaryPredicate.Update(e)).To(BeFalse())
+	})
+
+	It("Update returns true when a tenant label is added, set to empty, changed or removed", func() {
+		clusterSummaryPredicate := controllers.ClusterSummaryPredicate{Logger: logger}
+
+		for _, key := range []string{
+			libsveltosv1beta1.ServiceAccountNameLabel, libsveltosv1beta1.ServiceAccountNamespaceLabel,
+		} {
+			withValue := func(value string) *configv1beta1.ClusterSummary {
+				cs := clusterSummary.DeepCopy()
+				cs.Labels = map[string]string{key: value}
+				return cs
+			}
+			withoutLabel := clusterSummary.DeepCopy()
+			withoutLabel.Labels = nil
+
+			for _, change := range []struct{ oldClusterSummary, newClusterSummary *configv1beta1.ClusterSummary }{
+				{withoutLabel, withValue(randomString())},
+				{withValue(randomString()), withValue("")},
+				{withValue(randomString()), withValue(randomString())},
+				{withValue(randomString()), withoutLabel},
+			} {
+				e := event.UpdateEvent{ObjectNew: change.newClusterSummary, ObjectOld: change.oldClusterSummary}
+				Expect(clusterSummaryPredicate.Update(e)).To(BeTrue(), key)
+			}
+		}
+	})
+
 	It("Update returns true when FeatureSummaries change", func() {
 		clusterSummaryPredicate := controllers.ClusterSummaryPredicate{Logger: logger}
 

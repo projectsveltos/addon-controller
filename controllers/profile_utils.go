@@ -563,14 +563,22 @@ func updateClusterSummary(ctx context.Context, c client.Client, profileScope *sc
 	clusterSummary *configv1beta1.ClusterSummary, cluster *corev1.ObjectReference,
 ) (*configv1beta1.ClusterSummary, error) {
 
+	// The tenant identity is not part of the spec: it is always kept in sync, even in OneTime mode.
+	// Otherwise a wrong identity could never be fixed on an existing ClusterSummary.
 	if profileScope.IsOneTimeSync() {
-		return clusterSummary, nil
+		if !tenantLabelsChanged(profileScope.Profile.GetLabels(), clusterSummary.Labels) {
+			return clusterSummary, nil
+		}
+		setTenantLabels(clusterSummary, profileScope.Profile.GetLabels())
+		err := c.Update(ctx, clusterSummary)
+		return clusterSummary, err
 	}
 
 	annotations := getClusterSummaryAnnotations(profileScope.Profile.GetAnnotations(), clusterSummary.Annotations)
 
 	if reflect.DeepEqual(profileScope.GetSpec(), clusterSummary.Spec.ClusterProfileSpec) &&
-		reflect.DeepEqual(annotations, clusterSummary.Annotations) {
+		reflect.DeepEqual(annotations, clusterSummary.Annotations) &&
+		!tenantLabelsChanged(profileScope.Profile.GetLabels(), clusterSummary.Labels) {
 		// Nothing has changed
 		return clusterSummary, nil
 	}
@@ -628,15 +636,40 @@ func addClusterSummaryLabels(clusterSummary *configv1beta1.ClusterSummary, profi
 		deployer.AddLabel(clusterSummary, configv1beta1.ClusterTypeLabel, string(libsveltosv1beta1.ClusterTypeCapi))
 	}
 
-	clusterProfileLabels := profileScope.Profile.GetLabels()
-	if clusterProfileLabels != nil {
-		v, ok := clusterProfileLabels[libsveltosv1beta1.ServiceAccountNameLabel]
-		if ok {
-			deployer.AddLabel(clusterSummary, libsveltosv1beta1.ServiceAccountNameLabel, v)
+	setTenantLabels(clusterSummary, profileScope.Profile.GetLabels())
+}
+
+// tenantLabelKeys are the labels carrying the identity (ServiceAccount) a ClusterProfile/Profile
+// is deployed with.
+func tenantLabelKeys() []string {
+	return []string{
+		libsveltosv1beta1.ServiceAccountNameLabel,
+		libsveltosv1beta1.ServiceAccountNamespaceLabel,
+	}
+}
+
+// tenantLabelsChanged returns true if the tenant labels differ between the two sets of labels.
+// A label that is missing is different from a label set to an empty value.
+func tenantLabelsChanged(currentLabels, expectedLabels map[string]string) bool {
+	for _, key := range tenantLabelKeys() {
+		currentValue, currentOk := currentLabels[key]
+		expectedValue, expectedOk := expectedLabels[key]
+		if currentOk != expectedOk || currentValue != expectedValue {
+			return true
 		}
-		v, ok = clusterProfileLabels[libsveltosv1beta1.ServiceAccountNamespaceLabel]
-		if ok {
-			deployer.AddLabel(clusterSummary, libsveltosv1beta1.ServiceAccountNamespaceLabel, v)
+	}
+
+	return false
+}
+
+// setTenantLabels makes the tenant labels of the ClusterSummary identical to the ones of the
+// ClusterProfile/Profile: a label missing on the ClusterProfile/Profile is removed.
+func setTenantLabels(clusterSummary *configv1beta1.ClusterSummary, profileLabels map[string]string) {
+	for _, key := range tenantLabelKeys() {
+		if value, ok := profileLabels[key]; ok {
+			deployer.AddLabel(clusterSummary, key, value)
+		} else {
+			delete(clusterSummary.Labels, key)
 		}
 	}
 }

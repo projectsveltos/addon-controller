@@ -294,7 +294,12 @@ func postProcessDeployedHelmCharts(ctx context.Context, clusterSummary *configv1
 	if err != nil {
 		return err
 	}
-	return clusterops.ValidateHealthPolicies(ctx, c, clusterSummary, getSveltosNamespace(), remoteRestConfig,
+	referenceClient, err := getReferenceClient(c, clusterSummary)
+	if err != nil {
+		return err
+	}
+
+	return clusterops.ValidateHealthPolicies(ctx, referenceClient, clusterSummary, getSveltosNamespace(), remoteRestConfig,
 		clusterSummary.Spec.ClusterProfileSpec.ValidateHealths, libsveltosv1beta1.FeatureHelm, false, logger)
 }
 
@@ -1107,6 +1112,11 @@ func getHelmChartHash(ctx context.Context, c client.Client, clusterSummary *conf
 	hash := sha256.Sum256(raw)
 	config += hex.EncodeToString((hash[:]))
 
+	c, err = getReferenceClient(c, clusterSummary)
+	if err != nil {
+		return "", err
+	}
+
 	clusterNamespace := clusterSummary.Spec.ClusterNamespace
 	clusterName := clusterSummary.Spec.ClusterName
 	clusterType := clusterSummary.Spec.ClusterType
@@ -1779,8 +1789,13 @@ func createRegistryClientOptions(ctx context.Context, clusterSummary *configv1be
 			return nil, err
 		}
 
+		referenceClient, err := getReferenceClient(getManagementClusterClient(), clusterSummary)
+		if err != nil {
+			return registryOptions, err
+		}
+
 		secret := &corev1.Secret{}
-		err = getManagementClusterClient().Get(ctx,
+		err = referenceClient.Get(ctx,
 			types.NamespacedName{
 				Namespace: credentialSecretNamespace,
 				Name:      currentChart.RegistryCredentialsConfig.CredentialsSecretRef.Name,
@@ -2024,7 +2039,7 @@ func installRelease(ctx context.Context, clusterSummary *configv1beta1.ClusterSu
 	}
 
 	if needsCosignVerification(requestedChart) {
-		if verifyErr := verifyCosignSignature(ctx, requestedChart, chartName, clusterSummary.Namespace, logger); verifyErr != nil {
+		if verifyErr := verifyCosignSignature(ctx, requestedChart, chartName, clusterSummary, logger); verifyErr != nil {
 			return nil, verifyErr
 		}
 	}
@@ -2348,7 +2363,7 @@ func upgradeRelease(ctx context.Context, clusterSummary *configv1beta1.ClusterSu
 	}
 
 	if needsCosignVerification(requestedChart) {
-		if verifyErr := verifyCosignSignature(ctx, requestedChart, chartName, clusterSummary.Namespace, logger); verifyErr != nil {
+		if verifyErr := verifyCosignSignature(ctx, requestedChart, chartName, clusterSummary, logger); verifyErr != nil {
 			return nil, verifyErr
 		}
 	}
@@ -5269,6 +5284,11 @@ func getHelmChartPatchesHash(ctx context.Context, clusterSummary *configv1beta1.
 func getCredentialsAndCAFiles(ctx context.Context, c client.Client, clusterSummary *configv1beta1.ClusterSummary,
 	requestedChart *configv1beta1.HelmChart) (credentialsPath, caPath string, err error) {
 
+	c, err = getReferenceClient(c, clusterSummary)
+	if err != nil {
+		return "", "", err
+	}
+
 	credentialsPath, err = createFileWithCredentials(ctx, c, clusterSummary, requestedChart)
 	if err != nil {
 		return "", "", err
@@ -5301,7 +5321,7 @@ func createFileWithCredentials(ctx context.Context, c client.Client, clusterSumm
 	}
 
 	secret := &corev1.Secret{}
-	err = getManagementClusterClient().Get(ctx,
+	err = c.Get(ctx,
 		types.NamespacedName{
 			Namespace: namespace,
 			Name:      credSecretRef.Name,
@@ -5357,7 +5377,7 @@ func createFileWithCA(ctx context.Context, c client.Client, clusterSummary *conf
 	}
 
 	secret := &corev1.Secret{}
-	err = getManagementClusterClient().Get(ctx,
+	err = c.Get(ctx,
 		types.NamespacedName{
 			Namespace: namespace,
 			Name:      requestedChart.RegistryCredentialsConfig.CASecretRef.Name,
@@ -5502,7 +5522,12 @@ func getHelmChartAndRepoName(ctx context.Context, clusterSummary *configv1beta1.
 			return "", "", "", fmt.Errorf("failed to instantiate name: %w", err)
 		}
 
-		source, err := getSource(ctx, getManagementClusterClient(), namespace, name, sourceRef.Kind)
+		referenceClient, err := getReferenceClient(getManagementClusterClient(), clusterSummary)
+		if err != nil {
+			return "", "", "", err
+		}
+
+		source, err := getSource(ctx, referenceClient, namespace, name, sourceRef.Kind)
 		if err != nil {
 			return "", "", "", err
 		}

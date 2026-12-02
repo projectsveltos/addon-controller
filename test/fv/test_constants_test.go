@@ -159,6 +159,8 @@ const (
 	// Kubernetes resource types
 	serviceAccountsResource = "serviceaccounts"
 	configMapsResource      = "configmaps"
+	deploymentsResource     = "deployments"
+	getVerb                 = "get"
 
 	// Kubernetes kinds
 	kindService = "Service"

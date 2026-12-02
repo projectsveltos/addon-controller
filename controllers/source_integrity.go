@@ -58,7 +58,7 @@ func needsProvenanceVerification(requestedChart *configv1beta1.HelmChart) bool {
 // ociChartRef is the chart reference as returned by getHelmChartAndRepoName, e.g.
 // "oci://registry.example.com/charts/myapp". The version tag is appended from requestedChart.ChartVersion.
 func verifyCosignSignature(ctx context.Context, requestedChart *configv1beta1.HelmChart,
-	ociChartRef string, secretNamespace string, logger logr.Logger) error {
+	ociChartRef string, clusterSummary *configv1beta1.ClusterSummary, logger logr.Logger) error {
 
 	sv := requestedChart.SignatureVerification
 
@@ -90,26 +90,9 @@ func verifyCosignSignature(ctx context.Context, requestedChart *configv1beta1.He
 		if sv.SecretRef == nil {
 			return fmt.Errorf("cosign: signatureVerification.secretRef is required when provider is PublicKey")
 		}
-		ns := sv.SecretRef.Namespace
-		if ns == "" {
-			ns = secretNamespace
-		}
-		secret := &corev1.Secret{}
-		if err := getManagementClusterClient().Get(ctx,
-			types.NamespacedName{Namespace: ns, Name: sv.SecretRef.Name},
-			secret); err != nil {
-			return fmt.Errorf("cosign: failed to get public key secret %s/%s: %w",
-				ns, sv.SecretRef.Name, err)
-		}
-		pubKeyPEM, ok := secret.Data["cosign.pub"]
-		if !ok {
-			return fmt.Errorf("cosign: secret %s/%s missing key \"cosign.pub\"",
-				ns, sv.SecretRef.Name)
-		}
-		verifier, err := loadCosignPublicKey(pubKeyPEM)
+		verifier, err := getCosignPublicKeyVerifier(ctx, sv.SecretRef, clusterSummary)
 		if err != nil {
-			return fmt.Errorf("cosign: failed to load public key from secret %s/%s: %w",
-				ns, sv.SecretRef.Name, err)
+			return err
 		}
 		checkOpts.SigVerifier = verifier
 		checkOpts.IgnoreTlog = true
@@ -207,6 +190,40 @@ func loadCosignPublicKey(pemData []byte) (sigsig.Verifier, error) {
 	return sigsig.LoadVerifier(pub, crypto.SHA256)
 }
 
+// getCosignPublicKeyVerifier returns the verifier built from the public key in the Secret referenced by
+// secretRef. The Secret is read as the ServiceAccount when clusterSummary belongs to a tenant. When
+// the namespace is not set, the namespace of the ClusterSummary is used.
+func getCosignPublicKeyVerifier(ctx context.Context, secretRef *corev1.SecretReference,
+	clusterSummary *configv1beta1.ClusterSummary) (sigsig.Verifier, error) {
+
+	ns := secretRef.Namespace
+	if ns == "" {
+		ns = clusterSummary.Namespace
+	}
+
+	referenceClient, err := getReferenceClient(getManagementClusterClient(), clusterSummary)
+	if err != nil {
+		return nil, err
+	}
+
+	secret := &corev1.Secret{}
+	if err := referenceClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: secretRef.Name}, secret); err != nil {
+		return nil, fmt.Errorf("cosign: failed to get public key secret %s/%s: %w", ns, secretRef.Name, err)
+	}
+
+	pubKeyPEM, ok := secret.Data["cosign.pub"]
+	if !ok {
+		return nil, fmt.Errorf("cosign: secret %s/%s missing key \"cosign.pub\"", ns, secretRef.Name)
+	}
+
+	verifier, err := loadCosignPublicKey(pubKeyPEM)
+	if err != nil {
+		return nil, fmt.Errorf("cosign: failed to load public key from secret %s/%s: %w", ns, secretRef.Name, err)
+	}
+
+	return verifier, nil
+}
+
 // createFileWithKeyring reads the GPG keyring from the Secret referenced by
 // ProvenanceVerification.KeyringSecretRef and writes it to a temporary file.
 // The caller is responsible for removing the file when done.
@@ -222,8 +239,12 @@ func createFileWithKeyring(ctx context.Context, clusterSummary *configv1beta1.Cl
 	if ns == "" {
 		ns = clusterSummary.Namespace
 	}
+	referenceClient, err := getReferenceClient(getManagementClusterClient(), clusterSummary)
+	if err != nil {
+		return "", err
+	}
 	secret := &corev1.Secret{}
-	if err := getManagementClusterClient().Get(ctx,
+	if err := referenceClient.Get(ctx,
 		types.NamespacedName{Namespace: ns, Name: secretRef.Name},
 		secret); err != nil {
 		return "", fmt.Errorf("failed to get keyring secret %s/%s: %w",

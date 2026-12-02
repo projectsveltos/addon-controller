@@ -935,6 +935,69 @@ var _ = Describe("ClustersummaryController", func() {
 		).Should(BeTrue())
 	})
 
+	It("Does nothing when the tenant labels are set to an empty value", func() {
+		clusterSummary.Labels = map[string]string{
+			libsveltosv1beta1.ServiceAccountNameLabel:      "",
+			libsveltosv1beta1.ServiceAccountNamespaceLabel: randomString(),
+		}
+		initObjects := []client.Object{
+			clusterProfile,
+			clusterSummary,
+			cluster,
+		}
+
+		c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(initObjects...).WithObjects(initObjects...).Build()
+
+		deployer := fakedeployer.GetClient(context.TODO(), textlogger.NewLogger(textlogger.NewConfig()), c)
+		reconciler := getClusterSummaryReconciler(c, deployer)
+
+		clusterSummaryName := client.ObjectKey{Name: clusterSummary.Name, Namespace: clusterSummary.Namespace}
+		result, err := reconciler.Reconcile(context.TODO(), ctrl.Request{NamespacedName: clusterSummaryName})
+		Expect(err).ToNot(HaveOccurred())
+		// Non retriable: no requeue. A change of the labels on the ClusterSummary reconciles it again
+		Expect(result.RequeueAfter).To(BeZero())
+
+		currentClusterSummary := &configv1beta1.ClusterSummary{}
+		Expect(c.Get(context.TODO(), clusterSummaryName, currentClusterSummary)).To(Succeed())
+		Expect(currentClusterSummary.Status.FailureMessage).ToNot(BeNil())
+		Expect(*currentClusterSummary.Status.FailureMessage).To(ContainSubstring(libsveltosv1beta1.ServiceAccountNameLabel))
+		// Nothing was done: not even the finalizer was added
+		Expect(controllerutil.ContainsFinalizer(currentClusterSummary, configv1beta1.ClusterSummaryFinalizer)).To(BeFalse())
+	})
+
+	It("Does not delete a ClusterSummary whose tenant labels are set to an empty value", func() {
+		// Something might have been deployed before the labels were changed: the finalizer
+		// must stay so the user can decide how to fix the labels
+		now := metav1.Now()
+		clusterSummary.DeletionTimestamp = &now
+		clusterSummary.Finalizers = []string{configv1beta1.ClusterSummaryFinalizer}
+		clusterSummary.Labels = map[string]string{
+			libsveltosv1beta1.ServiceAccountNameLabel:      randomString(),
+			libsveltosv1beta1.ServiceAccountNamespaceLabel: "",
+		}
+		initObjects := []client.Object{
+			clusterProfile,
+			clusterSummary,
+			cluster,
+		}
+
+		c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(initObjects...).WithObjects(initObjects...).Build()
+
+		deployer := fakedeployer.GetClient(context.TODO(), textlogger.NewLogger(textlogger.NewConfig()), c)
+		reconciler := getClusterSummaryReconciler(c, deployer)
+
+		clusterSummaryName := client.ObjectKey{Name: clusterSummary.Name, Namespace: clusterSummary.Namespace}
+		result, err := reconciler.Reconcile(context.TODO(), ctrl.Request{NamespacedName: clusterSummaryName})
+		Expect(err).ToNot(HaveOccurred())
+		Expect(result.RequeueAfter).To(BeZero())
+
+		currentClusterSummary := &configv1beta1.ClusterSummary{}
+		Expect(c.Get(context.TODO(), clusterSummaryName, currentClusterSummary)).To(Succeed())
+		Expect(controllerutil.ContainsFinalizer(currentClusterSummary, configv1beta1.ClusterSummaryFinalizer)).To(BeTrue())
+		Expect(currentClusterSummary.Status.FailureMessage).ToNot(BeNil())
+		Expect(*currentClusterSummary.Status.FailureMessage).To(ContainSubstring(libsveltosv1beta1.ServiceAccountNamespaceLabel))
+	})
+
 	It("shouldRedeploy returns true in DryRun mode", func() {
 		clusterSummary.Spec.ClusterProfileSpec.SyncMode = configv1beta1.SyncModeDryRun
 		clusterSummary.Status.FeatureSummaries = []configv1beta1.FeatureSummary{

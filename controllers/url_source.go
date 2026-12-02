@@ -66,6 +66,18 @@ type remoteFetchOptions struct {
 	// plainHTTP uses an insecure HTTP connection instead of HTTPS when
 	// fetching from an OCI registry ("oci://" scheme). Ignored otherwise.
 	plainHTTP bool
+	// secretReader reads secretRef. It is the client returned by getReferenceClient: it reads as the
+	// ServiceAccount of a tenant. When nil, the management cluster client is used.
+	secretReader client.Client
+}
+
+// reader returns the client to read secretRef.
+func (o *remoteFetchOptions) reader() client.Client {
+	if o.secretReader != nil {
+		return o.secretReader
+	}
+
+	return getManagementClusterClient()
 }
 
 // instantiateRemoteURL instantiates rawURL for the target cluster. The URL of a RemoteURL
@@ -109,7 +121,7 @@ func fetchURL(ctx context.Context, rawURL string, opts remoteFetchOptions,
 		if err != nil {
 			return nil, fmt.Errorf("failed to instantiate secret name for URL %s: %w", rawURL, err)
 		}
-		secret, err := getSecret(ctx, getManagementClusterClient(),
+		secret, err := getSecret(ctx, opts.reader(),
 			types.NamespacedName{Namespace: ns, Name: name})
 		if err != nil {
 			return nil, fmt.Errorf("failed to get auth secret %s/%s for URL %s: %w",
@@ -250,7 +262,7 @@ func buildOCIAuthClient(ctx context.Context, rawURL, registryHost string, opts r
 		if err != nil {
 			return nil, fmt.Errorf("failed to instantiate secret name for OCI %s: %w", rawURL, err)
 		}
-		secret, err := getSecret(ctx, getManagementClusterClient(),
+		secret, err := getSecret(ctx, opts.reader(),
 			types.NamespacedName{Namespace: ns, Name: name})
 		if err != nil {
 			return nil, fmt.Errorf("failed to get auth secret %s/%s for OCI %s: %w",
@@ -485,10 +497,15 @@ func deployContentOfURL(ctx context.Context, deployingToMgmtCluster bool, destCo
 		return nil, &configv1beta1.TemplateInstantiationError{Message: msg}
 	}
 
+	secretReader, err := getReferenceClient(getManagementClusterClient(), dCtx.clusterSummary)
+	if err != nil {
+		return nil, err
+	}
 	opts := remoteFetchOptions{
 		secretRef:             ref.SecretRef,
 		insecureSkipTLSVerify: ref.InsecureSkipTLSVerify,
 		plainHTTP:             ref.PlainHTTP,
+		secretReader:          secretReader,
 	}
 	body, err := fetchContent(ctx, instantiatedURL, opts,
 		dCtx.clusterSummary.Spec.ClusterNamespace, dCtx.clusterSummary.Spec.ClusterName,

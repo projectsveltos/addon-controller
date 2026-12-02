@@ -355,6 +355,13 @@ func (p ClusterSummaryPredicate) Update(e event.UpdateEvent) bool {
 		return true
 	}
 
+	// The tenant identity decides which permissions are used to deploy: a change must be acted on.
+	// This is also what unblocks a ClusterSummary stopped because of an invalid identity.
+	if tenantLabelsChanged(oldClusterSummary.GetLabels(), newClusterSummary.GetLabels()) {
+		log.V(logs.LogVerbose).Info("Tenant labels changed. Reconciling ClusterSummary.")
+		return true
+	}
+
 	// ProfileRedeployAnnotation is part of the hash: a change forces a redeployment, which
 	// can only happen if the ClusterSummary is reconciled
 	newAnnot := newClusterSummary.GetAnnotations()

@@ -244,7 +244,12 @@ func processKustomizeDeployment(ctx context.Context, remoteRestConfig *rest.Conf
 		return err
 	}
 
-	return clusterops.ValidateHealthPolicies(ctx, c, clusterSummary, getSveltosNamespace(), remoteRestConfig,
+	referenceClient, err := getReferenceClient(c, clusterSummary)
+	if err != nil {
+		return err
+	}
+
+	return clusterops.ValidateHealthPolicies(ctx, referenceClient, clusterSummary, getSveltosNamespace(), remoteRestConfig,
 		clusterSummary.Spec.ClusterProfileSpec.ValidateHealths, libsveltosv1beta1.FeatureKustomize, false, logger)
 }
 
@@ -431,6 +436,11 @@ func getHashFromKustomizationRef(ctx context.Context, c client.Client, clusterSu
 		return getHashFromRemoteKustomizeURL(ctx, kustomizationRef.RemoteURL, clusterSummary, logger)
 	}
 
+	c, err := getReferenceClient(c, clusterSummary)
+	if err != nil {
+		return nil, err
+	}
+
 	var result string
 	namespace, err := libsveltostemplate.GetReferenceResourceNamespace(ctx, c, clusterSummary.Spec.ClusterNamespace,
 		clusterSummary.Spec.ClusterName, kustomizationRef.Namespace, clusterSummary.Spec.ClusterType)
@@ -509,10 +519,15 @@ func getHashFromRemoteKustomizeURL(ctx context.Context, remoteURL *configv1beta1
 		return nil, nil
 	}
 
+	secretReader, err := getReferenceClient(getManagementClusterClient(), clusterSummary)
+	if err != nil {
+		return nil, err
+	}
 	opts := remoteFetchOptions{
 		secretRef:             remoteURL.SecretRef,
 		insecureSkipTLSVerify: remoteURL.InsecureSkipTLSVerify,
 		plainHTTP:             remoteURL.PlainHTTP,
+		secretReader:          secretReader,
 	}
 	body, err := fetchContentForHash(ctx, instantiatedURL, opts,
 		clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
@@ -583,6 +598,11 @@ func getKustomizeSubstituteValues(ctx context.Context, c client.Client, clusterS
 // getKustomizeSubstituteValuesFrom return key-value pair from referenced ConfigMap/Secret
 func getKustomizeSubstituteValuesFrom(ctx context.Context, c client.Client, clusterSummary *configv1beta1.ClusterSummary,
 	kustomizationRef *configv1beta1.KustomizationRef, logger logr.Logger) (dynamicValues, staticValues map[string]string, err error) {
+
+	c, err = getReferenceClient(c, clusterSummary)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	return getKustomizeValuesFrom(ctx, c, clusterSummary, kustomizationRef.ValuesFrom, true, logger)
 }
@@ -843,7 +863,14 @@ func prepareFileSystem(ctx context.Context, c client.Client,
 
 	if kustomizationRef.RemoteURL != nil {
 		return prepareFileSystemWithRemoteURL(ctx, kustomizationRef, clusterSummary, logger)
-	} else if kustomizationRef.Kind == string(libsveltosv1beta1.ConfigMapReferencedResourceKind) {
+	}
+
+	c, err := getReferenceClient(c, clusterSummary)
+	if err != nil {
+		return "", err
+	}
+
+	if kustomizationRef.Kind == string(libsveltosv1beta1.ConfigMapReferencedResourceKind) {
 		return prepareFileSystemWithConfigMap(ctx, c, kustomizationRef, clusterSummary, logger)
 	} else if kustomizationRef.Kind == string(libsveltosv1beta1.SecretReferencedResourceKind) {
 		return prepareFileSystemWithSecret(ctx, c, kustomizationRef, clusterSummary, logger)
@@ -894,10 +921,16 @@ func prepareFileSystemWithRemoteURL(ctx context.Context, kustomizationRef *confi
 		return "", fmt.Errorf("tmp dir error: %w", err)
 	}
 
+	secretReader, err := getReferenceClient(getManagementClusterClient(), clusterSummary)
+	if err != nil {
+		os.RemoveAll(tmpDir)
+		return "", err
+	}
 	opts := remoteFetchOptions{
 		secretRef:             kustomizationRef.RemoteURL.SecretRef,
 		insecureSkipTLSVerify: kustomizationRef.RemoteURL.InsecureSkipTLSVerify,
 		plainHTTP:             kustomizationRef.RemoteURL.PlainHTTP,
+		secretReader:          secretReader,
 	}
 	err = fetchContentToDir(ctx, instantiatedURL, opts,
 		clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName, clusterSummary.Spec.ClusterType,

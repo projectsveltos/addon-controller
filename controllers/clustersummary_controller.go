@@ -294,8 +294,9 @@ func (r *ClusterSummaryReconciler) blockOnInvalidTenantIdentity(clusterSummary *
 	return true
 }
 
-// checkClusterHealth checks if the cluster is ready and the agent is healthy.
-// Returns (proceed, result, error)
+// checkClusterHealth checks the preconditions reconcileNormal needs: the cluster is ready, the
+// agent is healthy, and - for a ClusterSummary owned by a Profile - its content is exactly what
+// the Profile reconciler would have produced. Returns (proceed, error).
 func (r *ClusterSummaryReconciler) checkClusterHealth(ctx context.Context,
 	clusterSummaryScope *scope.ClusterSummaryScope, logger logr.Logger) (bool, error) {
 
@@ -323,7 +324,34 @@ func (r *ClusterSummaryReconciler) checkClusterHealth(ctx context.Context,
 		return false, nil
 	}
 
+	// 3. Check the ClusterSummary content itself is trustworthy
+	if !r.rejectInvalidProfileClusterSummary(ctx, clusterSummaryScope, logger) {
+		return false, nil
+	}
+
 	return true, nil
+}
+
+// rejectInvalidProfileClusterSummary reports whether clusterSummaryScope's ClusterSummary may
+// proceed to reconcileNormal. A ClusterSummary owned by a Profile (not a ClusterProfile, which
+// is admin-level) must be exactly what the Profile reconciler would have produced for it; one
+// that is not - for instance a forged ClusterSummary whose templateResourceRefs/policyRefs/etc
+// point at another tenant's namespace - is refused rather than deployed with the controller's
+// own rights. See isProfileClusterSummaryValid.
+func (r *ClusterSummaryReconciler) rejectInvalidProfileClusterSummary(ctx context.Context,
+	clusterSummaryScope *scope.ClusterSummaryScope, logger logr.Logger) bool {
+
+	if clusterSummaryScope.Profile.GetObjectKind().GroupVersionKind().Kind != configv1beta1.ProfileKind {
+		return true
+	}
+	if isProfileClusterSummaryValid(clusterSummaryScope.ClusterSummary) {
+		return true
+	}
+
+	msg := "ClusterSummary does not match what its owning Profile would produce. Not deploying it."
+	logger.V(logs.LogInfo).Info(msg)
+	r.handleClusterNotUsable(ctx, clusterSummaryScope, msg, logger)
+	return false
 }
 
 // Helper to avoid repeating the "Not Ready/Not Healthy" boilerplate

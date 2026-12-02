@@ -19,6 +19,7 @@ package controllers
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"sync"
 
 	corev1 "k8s.io/api/core/v1"
@@ -310,85 +311,110 @@ func (r *ProfileReconciler) WatchForCAPI(mgr ctrl.Manager, c controller.Controll
 }
 
 func (r *ProfileReconciler) limitReferencesToNamespace(profile *configv1beta1.Profile) {
-	for i := range profile.Spec.ClusterRefs {
-		profile.Spec.ClusterRefs[i].Namespace = profile.Namespace
+	limitSpecReferencesToNamespace(&profile.Spec, profile.Namespace)
+}
+
+// limitSpecReferencesToNamespace resets every reference to a management-cluster ConfigMap/Secret
+// (and other similarly namespaced references) within spec so each one stays within namespace.
+//
+// Profile.Spec and ClusterSummary.Spec.ClusterProfileSpec are both the same underlying Spec type:
+// this is shared by the Profile reconciler, which pins a tenant Profile's own references to its
+// namespace before any ClusterSummary is created from it, and by isProfileClusterSummaryValid,
+// which checks that a ClusterSummary owned by a Profile is still pinned the same way.
+func limitSpecReferencesToNamespace(spec *configv1beta1.Spec, namespace string) {
+	for i := range spec.ClusterRefs {
+		spec.ClusterRefs[i].Namespace = namespace
 	}
 
-	for i := range profile.Spec.PolicyRefs {
-		profile.Spec.PolicyRefs[i].Namespace = profile.Namespace
-		if profile.Spec.PolicyRefs[i].RemoteURL != nil &&
-			profile.Spec.PolicyRefs[i].RemoteURL.SecretRef != nil {
+	for i := range spec.PolicyRefs {
+		spec.PolicyRefs[i].Namespace = namespace
+		if spec.PolicyRefs[i].RemoteURL != nil &&
+			spec.PolicyRefs[i].RemoteURL.SecretRef != nil {
 
-			profile.Spec.PolicyRefs[i].RemoteURL.SecretRef.Namespace = profile.Namespace
+			spec.PolicyRefs[i].RemoteURL.SecretRef.Namespace = namespace
 		}
 	}
 
-	for i := range profile.Spec.KustomizationRefs {
-		profile.Spec.KustomizationRefs[i].Namespace = profile.Namespace
-		r.limitKustomizationRefsToNamespace(profile, &profile.Spec.KustomizationRefs[i])
+	for i := range spec.KustomizationRefs {
+		spec.KustomizationRefs[i].Namespace = namespace
+		limitKustomizationRefsToNamespace(namespace, &spec.KustomizationRefs[i])
 	}
 
-	for i := range profile.Spec.HelmCharts {
-		hc := &profile.Spec.HelmCharts[i]
+	for i := range spec.HelmCharts {
+		hc := &spec.HelmCharts[i]
 		if hc.RegistryCredentialsConfig != nil {
 			if hc.RegistryCredentialsConfig.CredentialsSecretRef != nil {
-				hc.RegistryCredentialsConfig.CredentialsSecretRef.Namespace = profile.Namespace
+				hc.RegistryCredentialsConfig.CredentialsSecretRef.Namespace = namespace
 			}
 			if hc.RegistryCredentialsConfig.CASecretRef != nil {
-				hc.RegistryCredentialsConfig.CASecretRef.Namespace = profile.Namespace
+				hc.RegistryCredentialsConfig.CASecretRef.Namespace = namespace
 			}
 		}
 		for j := range hc.ValuesFrom {
-			hc.ValuesFrom[j].Namespace = profile.Namespace
+			hc.ValuesFrom[j].Namespace = namespace
 		}
 		if hc.SignatureVerification != nil && hc.SignatureVerification.SecretRef != nil {
-			hc.SignatureVerification.SecretRef.Namespace = profile.Namespace
+			hc.SignatureVerification.SecretRef.Namespace = namespace
 		}
 		if hc.ProvenanceVerification != nil {
-			hc.ProvenanceVerification.KeyringSecretRef.Namespace = profile.Namespace
+			hc.ProvenanceVerification.KeyringSecretRef.Namespace = namespace
 		}
 	}
 
-	for i := range profile.Spec.PatchesFrom {
-		profile.Spec.PatchesFrom[i].Namespace = profile.Namespace
+	for i := range spec.PatchesFrom {
+		spec.PatchesFrom[i].Namespace = namespace
 	}
 
-	for i := range profile.Spec.TemplateResourceRefs {
-		profile.Spec.TemplateResourceRefs[i].Resource.Namespace = profile.Namespace
+	for i := range spec.TemplateResourceRefs {
+		spec.TemplateResourceRefs[i].Resource.Namespace = namespace
 	}
 
-	r.limitJobChecksToNamespace(profile, profile.Spec.PreDeployChecks)
-	r.limitJobChecksToNamespace(profile, profile.Spec.ValidateHealths)
-	r.limitJobChecksToNamespace(profile, profile.Spec.PreDeleteChecks)
-	r.limitJobChecksToNamespace(profile, profile.Spec.PostDeleteChecks)
+	limitJobChecksToNamespace(namespace, spec.PreDeployChecks)
+	limitJobChecksToNamespace(namespace, spec.ValidateHealths)
+	limitJobChecksToNamespace(namespace, spec.PreDeleteChecks)
+	limitJobChecksToNamespace(namespace, spec.PostDeleteChecks)
 }
 
 // limitJobChecksToNamespace resets the namespace of the ConfigMap/Secret referenced
 // by each JobCheck. The Job manifest is read from the management cluster.
 // Other Namespace fields in ValidateHealth refer to resources in the managed cluster
 // and are left untouched.
-func (r *ProfileReconciler) limitJobChecksToNamespace(profile *configv1beta1.Profile,
-	checks []libsveltosv1beta1.ValidateHealth) {
-
+func limitJobChecksToNamespace(namespace string, checks []libsveltosv1beta1.ValidateHealth) {
 	for i := range checks {
 		if checks[i].JobCheck != nil {
-			checks[i].JobCheck.JobRef.Namespace = profile.Namespace
+			checks[i].JobCheck.JobRef.Namespace = namespace
 		}
 	}
 }
 
 // limitKustomizationRefsToNamespace reset Namespace of all ConfigMap/Secret
 // instances referenced by kustomizationRef.
-func (r *ProfileReconciler) limitKustomizationRefsToNamespace(profile *configv1beta1.Profile,
-	kustomizationRef *configv1beta1.KustomizationRef) {
-
+func limitKustomizationRefsToNamespace(namespace string, kustomizationRef *configv1beta1.KustomizationRef) {
 	for i := range kustomizationRef.ValuesFrom {
-		kustomizationRef.ValuesFrom[i].Namespace = profile.Namespace
+		kustomizationRef.ValuesFrom[i].Namespace = namespace
 	}
 
 	if kustomizationRef.RemoteURL != nil && kustomizationRef.RemoteURL.SecretRef != nil {
-		kustomizationRef.RemoteURL.SecretRef.Namespace = profile.Namespace
+		kustomizationRef.RemoteURL.SecretRef.Namespace = namespace
 	}
+}
+
+// isProfileClusterSummaryValid reports whether a ClusterSummary owned by a Profile is exactly
+// what the Profile reconciler would have produced for it: ClusterNamespace matches the
+// ClusterSummary's own namespace, and ClusterProfileSpec has every reference already pinned to
+// that namespace. A ClusterSummary failing this check was not created by the Profile reconciler
+// as intended - for instance a forged ClusterSummary whose templateResourceRefs/policyRefs/etc
+// point at another tenant's namespace - and must not be deployed with the controller's own
+// rights.
+func isProfileClusterSummaryValid(clusterSummary *configv1beta1.ClusterSummary) bool {
+	if clusterSummary.Spec.ClusterNamespace != clusterSummary.Namespace {
+		return false
+	}
+
+	pinnedSpec := clusterSummary.Spec.ClusterProfileSpec.DeepCopy()
+	limitSpecReferencesToNamespace(pinnedSpec, clusterSummary.Namespace)
+
+	return reflect.DeepEqual(pinnedSpec, &clusterSummary.Spec.ClusterProfileSpec)
 }
 
 func (r *ProfileReconciler) cleanMaps(profileScope *scope.ProfileScope) {

@@ -51,6 +51,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
+	"github.com/projectsveltos/addon-controller/controllers/chartmanager"
 	"github.com/projectsveltos/addon-controller/lib/clusterops"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	"github.com/projectsveltos/libsveltos/lib/clustercache"
@@ -880,42 +881,143 @@ func validateProfileServiceAccountNamespace(clusterSummary *configv1beta1.Cluste
 func getClusterSummaryAndClusterClient(ctx context.Context, clusterNamespace, clusterSummaryName string,
 	c client.Client, logger logr.Logger) (*configv1beta1.ClusterSummary, client.Client, error) {
 
+	clusterSummary, err := getClusterSummaryToDeploy(ctx, clusterNamespace, clusterSummaryName, c, logger)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	clusterClient, err := getClusterClient(ctx, clusterSummary, logger)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return clusterSummary, clusterClient, nil
+}
+
+// getClusterSummaryToDeploy gets ClusterSummary.
+// Returns an err if ClusterSummary or associated CAPI Cluster are marked for deletion, or if an
+// error occurs while getting resources.
+func getClusterSummaryToDeploy(ctx context.Context, clusterNamespace, clusterSummaryName string,
+	c client.Client, logger logr.Logger) (*configv1beta1.ClusterSummary, error) {
+
 	// Get ClusterSummary that requested this
 	clusterSummary := &configv1beta1.ClusterSummary{}
 	if err := c.Get(ctx,
 		types.NamespacedName{Namespace: clusterNamespace, Name: clusterSummaryName}, clusterSummary); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
 	if !clusterSummary.DeletionTimestamp.IsZero() {
 		logger.V(logs.LogInfo).Info("ClusterSummary is marked for deletion. Nothing to do.")
 		// if clusterSummary is marked for deletion, there is nothing to deploy
-		return nil, nil, fmt.Errorf("clustersummary is marked for deletion")
+		return nil, fmt.Errorf("clustersummary is marked for deletion")
 	}
 
 	// Get Cluster
 	cluster, err := clusterproxy.GetCluster(ctx, c, clusterSummary.Spec.ClusterNamespace,
 		clusterSummary.Spec.ClusterName, clusterSummary.Spec.ClusterType)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
 	if !cluster.GetDeletionTimestamp().IsZero() {
 		logger.V(logs.LogInfo).Info("cluster is marked for deletion. Nothing to do.")
 		// if cluster is marked for deletion, there is nothing to deploy
-		return nil, nil, fmt.Errorf("cluster is marked for deletion")
+		return nil, fmt.Errorf("cluster is marked for deletion")
 	}
+
+	return clusterSummary, nil
+}
+
+// getClusterClient returns the client to access the CAPI/Sveltos Cluster, with the permissions
+// of the tenant admin if the ClusterSummary was created by one.
+func getClusterClient(ctx context.Context, clusterSummary *configv1beta1.ClusterSummary,
+	logger logr.Logger) (client.Client, error) {
 
 	adminNamespace, adminName := getClusterSummaryAdmin(clusterSummary)
 	// Kubeconfig Secret read: must bypass any Secret-cache scoping, so use the
-	// direct client rather than the c passed into this function.
-	clusterClient, err := clustercache.GetManager().GetKubernetesClient(ctx, getManagementClusterClient(), clusterSummary.Spec.ClusterNamespace,
+	// direct client rather than the one used to get the ClusterSummary.
+	return clustercache.GetManager().GetKubernetesClient(ctx, getManagementClusterClient(), clusterSummary.Spec.ClusterNamespace,
 		clusterSummary.Spec.ClusterName, adminNamespace, adminName, clusterSummary.Spec.ClusterType, logger)
-	if err != nil {
-		return nil, nil, err
+}
+
+// needsRemoteAccess returns true if deploying featureID for clusterSummary requires access to the
+// managed cluster: something is deployed there, or checks run against it.
+// PolicyRefs and KustomizationRefs can be deployed in the management cluster (DeploymentTypeLocal).
+// Helm charts are always deployed in the managed cluster.
+func needsRemoteAccess(clusterSummary *configv1beta1.ClusterSummary, featureID libsveltosv1beta1.FeatureID) bool {
+	spec := &clusterSummary.Spec.ClusterProfileSpec
+
+	// Both kind of checks are run against the managed cluster
+	if len(spec.PreDeployChecks) > 0 || len(spec.ValidateHealths) > 0 {
+		return true
 	}
 
-	return clusterSummary, clusterClient, nil
+	switch featureID {
+	case libsveltosv1beta1.FeatureResources:
+		for i := range spec.PolicyRefs {
+			if spec.PolicyRefs[i].DeploymentType != configv1beta1.DeploymentTypeLocal {
+				return true
+			}
+		}
+		return false
+	case libsveltosv1beta1.FeatureKustomize:
+		for i := range spec.KustomizationRefs {
+			if spec.KustomizationRefs[i].DeploymentType != configv1beta1.DeploymentTypeLocal {
+				return true
+			}
+		}
+		return false
+	case libsveltosv1beta1.FeatureHelm:
+		return true
+	default:
+		return true
+	}
+}
+
+// skipRemoteAccessToUndeployHelm returns true if the ClusterSummary was created by a tenant (ServiceAccount
+// labels are set) and there is no helm release to undeploy from the managed cluster. A tenant that never
+// deployed a helm chart must not need access to the managed cluster to have its ClusterSummary removed.
+// There is something to undeploy if:
+//   - helm charts are still referenced (they are uninstalled); or
+//   - the ClusterSummary is the manager of a release registered with the chart manager. This is how
+//     releases that are not referenced anymore (chart removed from the spec after being deployed) are found
+//     and uninstalled (see getStaleReleases); or
+//   - the status still lists helm releases (the chart manager registrations are rebuilt from it on restart).
+func skipRemoteAccessToUndeployHelm(ctx context.Context, c client.Client,
+	clusterSummary *configv1beta1.ClusterSummary) (bool, error) {
+
+	_, adminName := getClusterSummaryAdmin(clusterSummary)
+	if adminName == "" {
+		return false, nil
+	}
+
+	if len(clusterSummary.Spec.ClusterProfileSpec.HelmCharts) > 0 ||
+		len(clusterSummary.Status.HelmReleaseSummaries) > 0 {
+
+		return false, nil
+	}
+
+	chartManager, err := chartmanager.GetChartManagerInstance(ctx, c)
+	if err != nil {
+		return false, err
+	}
+
+	return len(chartManager.GetManagedHelmReleases(clusterSummary)) == 0, nil
+}
+
+// skipRemoteAccess returns true if the ClusterSummary was created by a tenant (ServiceAccount labels
+// are set) and deploying featureID does not require access to the managed cluster.
+// A tenant is granted access to a managed cluster only by a RoleRequest: a tenant who deploys only in the
+// management cluster must not need it. Anything else (including a ClusterSummary created by a platform
+// admin) is unchanged and fails if the managed cluster cannot be accessed.
+func skipRemoteAccess(clusterSummary *configv1beta1.ClusterSummary, featureID libsveltosv1beta1.FeatureID) bool {
+	_, adminName := getClusterSummaryAdmin(clusterSummary)
+	if adminName == "" {
+		return false
+	}
+
+	return !needsRemoteAccess(clusterSummary, featureID)
 }
 
 func appendPathAnnotations(object client.Object, path string) {
@@ -1238,7 +1340,8 @@ func setupRemoteConfigAndClient(isMgmtCluster bool, remoteConfig *rest.Config, r
 				UserName: fmt.Sprintf("system:serviceaccount:%s:%s", adminNamespace, adminName),
 			}
 		}
-		localClient, err := client.New(localConfig, client.Options{Scheme: remoteClient.Scheme()})
+		// remoteClient is nil when nothing is deployed in the managed cluster (see skipRemoteAccess)
+		localClient, err := client.New(localConfig, client.Options{Scheme: getManagementClusterClient().Scheme()})
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1581,9 +1684,12 @@ func tranformGroupVersionKindToString(gvks []schema.GroupVersionKind) []string {
 	return result
 }
 
-// getRestConfig returns restConfig to access remote cluster
+// getRestConfig returns restConfig to access remote cluster.
+// A nil restConfig is returned for a SveltosCluster in pull mode and when the ClusterSummary was created
+// by a tenant and featureID does not need to access the remote cluster (see skipRemoteAccess). In the latter
+// case nothing must be deployed in the managed cluster.
 func getRestConfig(ctx context.Context, clusterSummary *configv1beta1.ClusterSummary,
-	logger logr.Logger) (*rest.Config, logr.Logger, error) {
+	featureID libsveltosv1beta1.FeatureID, logger logr.Logger) (*rest.Config, logr.Logger, error) {
 
 	clusterNamespace := clusterSummary.Spec.ClusterNamespace
 	clusterName := clusterSummary.Spec.ClusterName
@@ -1591,6 +1697,11 @@ func getRestConfig(ctx context.Context, clusterSummary *configv1beta1.ClusterSum
 	adminNamespace, adminName := getClusterSummaryAdmin(clusterSummary)
 	logger = logger.WithValues("cluster", fmt.Sprintf("%s/%s", clusterNamespace, clusterName)).
 		WithValues("clusterSummary", clusterSummary.Name).WithValues("admin", fmt.Sprintf("%s/%s", adminNamespace, adminName))
+
+	if skipRemoteAccess(clusterSummary, featureID) {
+		logger.V(logs.LogDebug).Info("nothing to deploy in the remote cluster. Skip remote restConfig")
+		return nil, logger, nil
+	}
 
 	logger.V(logs.LogDebug).Info("get remote restConfig")
 	// Kubeconfig Secret read: must bypass any Secret-cache scoping, so use the
@@ -2187,6 +2298,11 @@ func getValuesFrom(ctx context.Context, c client.Client, clusterSummary *configv
 
 func validatePreDeployChecks(ctx context.Context, c client.Client, clusterSummary *configv1beta1.ClusterSummary,
 	featureID libsveltosv1beta1.FeatureID, logger logr.Logger) error {
+
+	// No check is run against the managed cluster (PreDeployChecks is empty, see needsRemoteAccess)
+	if skipRemoteAccess(clusterSummary, featureID) {
+		return nil
+	}
 
 	adminNamespace, adminName := getClusterSummaryAdmin(clusterSummary)
 	clusterNamespace := clusterSummary.Spec.ClusterNamespace

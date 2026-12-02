@@ -96,12 +96,12 @@ func deployKustomizeRefs(ctx context.Context, c client.Client,
 	o deployer.Options, logger logr.Logger) error {
 
 	// Get ClusterSummary that requested this
-	clusterSummary, _, err := getClusterSummaryAndClusterClient(ctx, clusterNamespace, applicant, c, logger)
+	clusterSummary, err := getClusterSummaryToDeploy(ctx, clusterNamespace, applicant, c, logger)
 	if err != nil {
 		return err
 	}
 
-	remoteRestConfig, logger, err := getRestConfig(ctx, clusterSummary, logger)
+	remoteRestConfig, logger, err := getRestConfig(ctx, clusterSummary, libsveltosv1beta1.FeatureKustomize, logger)
 	if err != nil {
 		return err
 	}
@@ -222,7 +222,7 @@ func processKustomizeDeployment(ctx context.Context, remoteRestConfig *rest.Conf
 		return err
 	}
 
-	err = updateClusterReportWithResourceReports(ctx, c, clusterSummary, remoteRestConfig == nil,
+	err = updateClusterReportWithResourceReports(ctx, c, clusterSummary, isPullMode,
 		remoteResourceReports, libsveltosv1beta1.FeatureKustomize)
 	if err != nil {
 		return err
@@ -1156,6 +1156,23 @@ func deployKustomizeResources(ctx context.Context, c client.Client, remoteRestCo
 		return localReports, nil, err
 	}
 
+	// No restConfig for the managed cluster: either the SveltosCluster is in pull mode or the ClusterSummary
+	// was created by a tenant and nothing needs to be deployed in the managed cluster (see skipRemoteAccess)
+	if remoteRestConfig == nil {
+		isPullMode, pullModeErr := clusterproxy.IsClusterInPullMode(ctx, c, dCtx.clusterSummary.Spec.ClusterNamespace,
+			dCtx.clusterSummary.Spec.ClusterName, dCtx.clusterSummary.Spec.ClusterType, logger)
+		if pullModeErr != nil {
+			return nil, nil, pullModeErr
+		}
+		if !isPullMode {
+			if len(objectsToDeployRemotely) > 0 {
+				return localReports, nil, fmt.Errorf("no access to the managed cluster, cannot deploy %d resources in it",
+					len(objectsToDeployRemotely))
+			}
+			return localReports, nil, nil
+		}
+	}
+
 	// Only for SveltosCluster in pull mode and when the content must be deployed in the managed cluster
 	if remoteRestConfig == nil {
 		bundleResources := make(map[string][]unstructured.Unstructured)
@@ -1410,7 +1427,7 @@ func extractTarGz(src, dest string) error {
 func instantiateResourceWithSubstituteValues(templateName string, resource []byte,
 	substituteValues map[string]string, useTxtFuncMap bool, logger logr.Logger) ([]byte, error) {
 
-	tmpl, err := template.New(templateName).Option("missingkey=error").Funcs(funcmap.SveltosFuncMap(useTxtFuncMap)).
+	tmpl, err := template.New(templateName).Option("missingkey=error").Funcs(funcmap.SveltosSandboxedFuncMap(useTxtFuncMap)).
 		Parse(string(resource))
 	if err != nil {
 		return nil, err

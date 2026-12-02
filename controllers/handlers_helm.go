@@ -379,16 +379,23 @@ func undeployHelmCharts(ctx context.Context, c client.Client,
 		return undeployHelmChartsInPullMode(ctx, c, clusterSummary, mgmtResources, logger)
 	}
 
-	// Kubeconfig Secret read: must bypass any Secret-cache scoping, so use the
-	// direct client rather than c.
-	remoteRestConfig, err := clustercache.GetManager().GetKubernetesRestConfig(ctx, getManagementClusterClient(),
-		clusterNamespace, clusterName, adminNamespace, adminName, clusterSummary.Spec.ClusterType, logger)
+	skipRemote, err := skipRemoteAccessToUndeployHelm(ctx, getManagementClusterClient(), clusterSummary)
 	if err != nil {
 		return err
 	}
+
 	var kubeconfig string
-	if remoteRestConfig != nil {
-		ctx = withRestConfig(ctx, remoteRestConfig)
+	if !skipRemote {
+		// Kubeconfig Secret read: must bypass any Secret-cache scoping, so use the
+		// direct client rather than c.
+		remoteRestConfig, restErr := clustercache.GetManager().GetKubernetesRestConfig(ctx, getManagementClusterClient(),
+			clusterNamespace, clusterName, adminNamespace, adminName, clusterSummary.Spec.ClusterType, logger)
+		if restErr != nil {
+			return restErr
+		}
+		if remoteRestConfig != nil {
+			ctx = withRestConfig(ctx, remoteRestConfig)
+		}
 	}
 
 	mgmtResources, err := collectTemplateResourceRefs(ctx, clusterSummary)

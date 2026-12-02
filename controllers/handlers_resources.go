@@ -52,9 +52,18 @@ func deployResources(ctx context.Context, c client.Client,
 	o deployer.Options, logger logr.Logger) error {
 
 	// Get ClusterSummary that requested this
-	clusterSummary, remoteClient, err := getClusterSummaryAndClusterClient(ctx, clusterNamespace, applicant, c, logger)
+	clusterSummary, err := getClusterSummaryToDeploy(ctx, clusterNamespace, applicant, c, logger)
 	if err != nil {
 		return err
+	}
+
+	// remoteClient is nil if nothing needs to be deployed in the managed cluster (see skipRemoteAccess)
+	var remoteClient client.Client
+	if !skipRemoteAccess(clusterSummary, libsveltosv1beta1.FeatureResources) {
+		remoteClient, err = getClusterClient(ctx, clusterSummary, logger)
+		if err != nil {
+			return err
+		}
 	}
 
 	isPullMode, err := clusterproxy.IsClusterInPullMode(ctx, c, clusterNamespace, clusterName, clusterType, logger)
@@ -62,7 +71,7 @@ func deployResources(ctx context.Context, c client.Client,
 		return err
 	}
 
-	remoteRestConfig, logger, err := getRestConfig(ctx, clusterSummary, logger)
+	remoteRestConfig, logger, err := getRestConfig(ctx, clusterSummary, libsveltosv1beta1.FeatureResources, logger)
 	if err != nil {
 		return err
 	}

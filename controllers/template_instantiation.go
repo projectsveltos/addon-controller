@@ -201,7 +201,7 @@ func instantiateTemplateValues(ctx context.Context, config *rest.Config, c clien
 		}
 	}
 
-	funcMap := funcmap.SveltosFuncMap(funcmap.HasTextTemplateAnnotation(clusterSummary.Annotations))
+	funcMap := funcmap.SveltosSandboxedFuncMap(funcmap.HasTextTemplateAnnotation(clusterSummary.Annotations))
 	funcMap["getResource"] = func(id string) map[string]interface{} {
 		u, ok := objects.MgmtResources[id]
 		if !ok {

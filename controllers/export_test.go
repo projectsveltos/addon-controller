@@ -147,6 +147,10 @@ var (
 	DeployContentOfSecret                = deployContentOfSecret
 	DeployContent                        = deployContent
 	GetClusterSummaryAdmin               = getClusterSummaryAdmin
+	NeedsRemoteAccess                    = needsRemoteAccess
+	SkipRemoteAccess                     = skipRemoteAccess
+	SkipRemoteAccessToUndeployHelm       = skipRemoteAccessToUndeployHelm
+	GetRestConfig                        = getRestConfig
 	GetReferenceClient                   = getReferenceClient
 	GetReferencedObject                  = getReferencedObject
 	GetValuesFrom                        = getValuesFrom

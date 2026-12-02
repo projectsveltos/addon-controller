@@ -60,7 +60,6 @@ import (
 	"github.com/projectsveltos/addon-controller/lib/clusterops"
 	"github.com/projectsveltos/addon-controller/pkg/scope"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
-	"github.com/projectsveltos/libsveltos/lib/clusterproxy"
 	"github.com/projectsveltos/libsveltos/lib/k8s_utils"
 	"github.com/projectsveltos/libsveltos/lib/pullmode"
 )
@@ -1927,9 +1926,14 @@ var _ = Describe("HandlersHelm", func() {
 
 		Expect(waitForObject(context.TODO(), testEnv.Client, clusterReport)).To(Succeed())
 
-		kubeconfig, closer, err := clusterproxy.CreateKubeconfig(textlogger.NewLogger(textlogger.NewConfig()), testEnv.Kubeconfig)
+		// HandleCharts takes the path of a kubeconfig file
+		kubeconfigFile, err := os.CreateTemp("", "kubeconfig")
 		Expect(err).To(BeNil())
-		defer closer()
+		kubeconfig := kubeconfigFile.Name()
+		defer os.Remove(kubeconfig)
+		_, err = kubeconfigFile.Write(testEnv.Kubeconfig)
+		Expect(err).To(BeNil())
+		Expect(kubeconfigFile.Close()).To(Succeed())
 
 		// ClusterSummary in DryRun mode. Nothing registered with chartManager with respect to the two referenced
 		// helm chart. So expect action for Install will be install, and the action for Uninstall will be no action as

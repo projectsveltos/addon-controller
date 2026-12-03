@@ -1055,6 +1055,15 @@ func uninstallHelmCharts(ctx context.Context, c client.Client, clusterSummary *c
 	return releaseReports, nil
 }
 
+// helmConfiguration returns the hash of the ClusterSummary HelmCharts. No ReferenceHash is returned: for
+// the Helm feature what changed is established comparing with ClusterSummary Status.HelmReleaseSummaries.
+func helmConfiguration(ctx context.Context, c client.Client, clusterSummary *configv1beta1.ClusterSummary,
+	logger logr.Logger) ([]byte, []configv1beta1.ReferenceHash, error) {
+
+	hash, err := helmHash(ctx, c, clusterSummary, logger)
+	return hash, nil, err
+}
+
 func helmHash(ctx context.Context, c client.Client, clusterSummary *configv1beta1.ClusterSummary,
 	logger logr.Logger) ([]byte, error) {
 

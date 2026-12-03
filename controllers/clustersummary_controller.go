@@ -619,11 +619,14 @@ func (r *ClusterSummaryReconciler) reconcileNormal(ctx context.Context,
 		clusterSummaryScope.ClusterSummary.Status.ReconciliationSuspended = true
 		suspensionReason := clusterPausedMessage
 		clusterSummaryScope.ClusterSummary.Status.SuspensionReason = &suspensionReason
+		// Nothing is deployed, but record which features have changes waiting for the cluster to be unpaused
+		r.updatePendingFeatures(ctx, clusterSummaryScope, logger)
 		return reconcile.Result{}, nil
 	}
 
 	clusterSummaryScope.ClusterSummary.Status.ReconciliationSuspended = false
 	clusterSummaryScope.ClusterSummary.Status.SuspensionReason = nil
+	clusterSummaryScope.ClusterSummary.Status.PendingFeatures = nil
 
 	if result := r.prepareForDeployment(ctx, clusterSummaryScope, logger); result.RequeueAfter > 0 {
 		return result, nil

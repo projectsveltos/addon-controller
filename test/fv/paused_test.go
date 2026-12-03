@@ -105,6 +105,28 @@ var _ = Describe("Feature", Serial, func() {
 			return apierrors.IsNotFound(err)
 		}, timeout/2, pollingInterval).Should(BeTrue())
 
+		Byf("Verifying ClusterSummary %s reports Resources as pending as cluster is paused", clusterSummary.Name)
+		Eventually(func() bool {
+			currentClusterSummary := &configv1beta1.ClusterSummary{}
+			err = k8sClient.Get(context.TODO(),
+				types.NamespacedName{Namespace: clusterSummary.Namespace, Name: clusterSummary.Name}, currentClusterSummary)
+			if err != nil {
+				return false
+			}
+			if len(currentClusterSummary.Status.PendingFeatures) != 1 {
+				return false
+			}
+			// The ConfigMap is what is pending
+			pending := currentClusterSummary.Status.PendingFeatures[0]
+			return pending.FeatureID == libsveltosv1beta1.FeatureResources &&
+				pending.Reason == configv1beta1.PendingReasonNotDeployed &&
+				len(pending.Items) == 1 &&
+				pending.Items[0].Kind == string(libsveltosv1beta1.ConfigMapReferencedResourceKind) &&
+				pending.Items[0].Namespace == configMap.Namespace &&
+				pending.Items[0].Name == configMap.Name &&
+				pending.Items[0].Change == configv1beta1.PendingChangeAdded
+		}, timeout, pollingInterval).Should(BeTrue())
+
 		Byf("Setting Cluster as unpaused")
 		setClusterPausedField(false)
 
@@ -116,6 +138,14 @@ var _ = Describe("Feature", Serial, func() {
 
 		Byf("Verifying ClusterSummary %s status is set to Deployed for Resources feature", clusterSummary.Name)
 		verifyFeatureStatusIsProvisioned(kindWorkloadCluster.GetNamespace(), clusterSummary.Name, libsveltosv1beta1.FeatureResources)
+
+		Byf("Verifying ClusterSummary %s does not report pending features anymore", clusterSummary.Name)
+		Eventually(func() bool {
+			currentClusterSummary := &configv1beta1.ClusterSummary{}
+			err = k8sClient.Get(context.TODO(),
+				types.NamespacedName{Namespace: clusterSummary.Namespace, Name: clusterSummary.Name}, currentClusterSummary)
+			return err == nil && len(currentClusterSummary.Status.PendingFeatures) == 0
+		}, timeout, pollingInterval).Should(BeTrue())
 
 		Byf("Changing clusterprofile to not reference configmap anymore")
 		Expect(k8sClient.Get(context.TODO(), types.NamespacedName{Name: clusterProfile.Name}, currentClusterProfile)).To(Succeed())

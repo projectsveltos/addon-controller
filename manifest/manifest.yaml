@@ -6826,6 +6826,10 @@ spec:
       jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
+    - description: Features with changes not deployed because reconciliation is suspended
+      jsonPath: .status.pendingFeatures[*].featureID
+      name: Pending
+      type: string
     - description: Indicates whether HelmCharts are all provisioned
       jsonPath: .status.featureSummaries[?(@.featureID=="Helm")].status
       name: HelmCharts
@@ -9404,6 +9408,54 @@ spec:
                       description: LastAppliedTime is the time feature was last reconciled
                       format: date-time
                       type: string
+                    referenceHashes:
+                      description: |-
+                        ReferenceHashes records, for each resource the feature configuration depends on (referenced
+                        ConfigMaps, Secrets and sources, templateResourceRefs), a short hash of its content at the time
+                        Hash was computed. Comparing it with the current content tells which resource changed when the
+                        feature has changes not deployed yet (see ClusterSummary Status.PendingFeatures).
+                        It always describes the configuration Hash was computed from. Not used by the Helm feature:
+                        HelmReleaseSummaries already records the same information.
+                      items:
+                        description: ReferenceHash is a short hash of the content
+                          of a resource a feature depends on.
+                        properties:
+                          hash:
+                            description: Hash is a short hash of the content of the
+                              resource
+                            type: string
+                          kind:
+                            description: Kind of the resource
+                            type: string
+                          name:
+                            description: Name of the resource
+                            type: string
+                          namespace:
+                            description: Namespace of the resource. Empty for cluster
+                              scoped resources.
+                            type: string
+                          source:
+                            description: Source tells where the resource is referenced
+                              from
+                            enum:
+                            - PolicyRef
+                            - KustomizationRef
+                            - TemplateResourceRef
+                            type: string
+                        required:
+                        - hash
+                        - kind
+                        - name
+                        - source
+                        type: object
+                      type: array
+                      x-kubernetes-list-type: atomic
+                    referencesRecorded:
+                      description: |-
+                        ReferencesRecorded is true when ReferenceHashes was recorded together with Hash. An empty
+                        ReferenceHashes then means the feature depends on no resource. It is false for a feature last
+                        deployed by a version that did not record ReferenceHashes.
+                      type: boolean
                     resourceSummaryDeployed:
                       description: |-
                         ResourceSummaryDeployed tracks whether a ResourceSummary was deployed
@@ -9555,6 +9607,92 @@ spec:
                   If not set, reconciliations will happen as usual.
                 format: date-time
                 type: string
+              pendingFeatures:
+                description: |-
+                  PendingFeatures lists the features whose desired configuration differs from what is currently
+                  deployed. It is only populated while reconciliation is suspended (for instance because the
+                  cluster is paused): in that state nothing is deployed, so this tells which features will be
+                  redeployed once reconciliation resumes. It is evaluated each time the ClusterSummary is
+                  reconciled while suspended, so it reflects the state at that moment. Cleared when reconciliation
+                  resumes.
+                items:
+                  description: PendingFeature describes a feature with changes that
+                    are not deployed yet.
+                  properties:
+                    featureID:
+                      description: FeatureID is an identifier of the feature with
+                        pending changes
+                      enum:
+                      - Resources
+                      - Helm
+                      - Kustomize
+                      type: string
+                    items:
+                      description: |-
+                        Items lists what changed in the feature configuration, when it can be established.
+                        For raw YAML and Kustomize a referenced resource is reported as a whole: which part of it
+                        changed is not reported. Changes that cannot be attributed to an item (the profile settings,
+                        or content fetched from a remote URL) are not listed.
+                      items:
+                        description: PendingItem describes one change not deployed
+                          yet.
+                        properties:
+                          change:
+                            description: Change is what happened to the item
+                            enum:
+                            - Added
+                            - Removed
+                            - Changed
+                            type: string
+                          detail:
+                            description: Detail provides more information, for instance
+                              what changed in a HelmChart
+                            type: string
+                          kind:
+                            description: 'Kind of the item: the kind of the referenced
+                              resource, or HelmChart'
+                            type: string
+                          name:
+                            description: Name of the item. For a HelmChart it is the
+                              release name.
+                            type: string
+                          namespace:
+                            description: Namespace of the item. For a HelmChart it
+                              is the release namespace.
+                            type: string
+                        required:
+                        - change
+                        - kind
+                        - name
+                        type: object
+                      type: array
+                      x-kubernetes-list-type: atomic
+                    itemsTruncated:
+                      description: ItemsTruncated is true when more than MaxPendingItems
+                        items changed, so Items is not complete.
+                      type: boolean
+                    message:
+                      description: |-
+                        Message provides more information. Set when Reason is EvaluationFailed, or when Items does not
+                        tell the whole story (for instance Items is empty because what changed cannot be attributed
+                        to a referenced resource).
+                      type: string
+                    reason:
+                      description: Reason is why the feature has pending changes
+                      enum:
+                      - ConfigurationChanged
+                      - NotDeployed
+                      - PendingRemoval
+                      - EvaluationFailed
+                      type: string
+                  required:
+                  - featureID
+                  - reason
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - featureID
+                x-kubernetes-list-type: map
               reconciliationSuspended:
                 description: |-
                   ReconciliationSuspended indicates whether the reconciliation loop for this

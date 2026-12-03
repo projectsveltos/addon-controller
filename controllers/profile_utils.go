@@ -714,6 +714,10 @@ func createClusterSummary(ctx context.Context, c client.Client, profileScope *sc
 // updateClusterSummaries for each Sveltos/Cluster currently matching ClusterProfile/Profile:
 // - creates corresponding ClusterSummary if one does not exist already
 // - updates (eventually) corresponding ClusterSummary if one already exists
+// When MaxUpdate is set, ClusterSummaries of paused clusters are updated last: only once all ClusterSummaries
+// of clusters that are not paused have been updated and are provisioned. A paused cluster is never programmed,
+// so it does not take one of the MaxUpdate slots. Updating its ClusterSummary only makes the new configuration
+// visible (ClusterSummary.Status.PendingFeatures), it does not deploy anything.
 // Return an error if due to MaxUpdate not all ClusterSummaries are synced
 func updateClusterSummaries(ctx context.Context, c client.Client, profileScope *scope.ProfileScope) error {
 	currentHash := getProfileSpecHash(profileScope)
@@ -738,6 +742,7 @@ func updateClusterSummaries(ctx context.Context, c client.Client, profileScope *
 	matchingClusterSummaryDeleted := false
 
 	skippedUpdate := false
+	var pausedClusters []corev1.ObjectReference
 	// Consider matchingCluster number and MaxUpdate, walk remaining matching clusters.  If more clusters can be
 	// updated, update ClusterSummary and add it to UpdatingClusters
 	for i := range profileScope.GetStatus().MatchingClusterRefs {
@@ -772,6 +777,12 @@ func updateClusterSummaries(ctx context.Context, c client.Client, profileScope *
 			continue
 		}
 
+		// Cluster is paused: its ClusterSummary is updated once all other clusters are done
+		if outcome == updateDeferred {
+			pausedClusters = append(pausedClusters, *cluster)
+			continue
+		}
+
 		if !updatingClusters.Has(cluster) {
 			updatingClusters.Insert(cluster)
 			profileScope.GetStatus().UpdatingClusters.Clusters =
@@ -793,6 +804,11 @@ func updateClusterSummaries(ctx context.Context, c client.Client, profileScope *
 		return fmt.Errorf("some clusterSummaries are being deleted. Must reconcile again")
 	}
 
+	err := updateClusterSummariesOfPausedClusters(ctx, c, profileScope, pausedClusters, updatingClusters)
+	if err != nil {
+		return err
+	}
+
 	// If all ClusterSummaries have been updated, reset Updated and Updating
 	profileScope.GetStatus().UpdatedClusters = configv1beta1.Clusters{}
 	profileScope.GetStatus().UpdatingClusters = configv1beta1.Clusters{}
@@ -810,10 +826,15 @@ const (
 	// updateThrottled: maxUpdate clusters are already being updated. The cluster must wait.
 	updateThrottled
 
-	// updateIgnored: nothing was done for the cluster, for instance because it is paused or not ready.
+	// updateIgnored: nothing was done for the cluster because it is not ready.
 	// The cluster is not counted as being updated. ClusterProfile/Profile reconciles again when the
 	// cluster changes.
 	updateIgnored
+
+	// updateDeferred: nothing was done for the cluster yet because it is paused and maxUpdate is set.
+	// The cluster is not counted as being updated. Its ClusterSummary is updated once all the clusters
+	// that are not paused have been updated and are provisioned.
+	updateDeferred
 )
 
 func updateClusterSummaryInstanceForCluster(ctx context.Context, c client.Client, cluster *corev1.ObjectReference,
@@ -835,8 +856,8 @@ func updateClusterSummaryInstanceForCluster(ctx context.Context, c client.Client
 	maxUpdate := getMaxUpdate(profileScope)
 
 	if maxUpdate != 0 {
-		// maxUpdate is set. Skip paused clusters (which would not be updated anyhow as set to paused)
-		// and try to pcik any non paused cluster
+		// maxUpdate is set. A paused cluster is not programmed, so it must not take one of the maxUpdate slots.
+		// Defer it and try to pick any non paused cluster
 		isClusterPaused, err := clusterproxy.IsClusterPaused(ctx, c, cluster.Namespace,
 			cluster.Name, clusterproxy.GetClusterType(cluster))
 		if err != nil {
@@ -845,8 +866,8 @@ func updateClusterSummaryInstanceForCluster(ctx context.Context, c client.Client
 		}
 		if isClusterPaused {
 			// Profile will react to a cluster switching from paused to unpaused
-			logger.V(logs.LogDebug).Info("Cluster is paused and maxUpdate is set. Ignore this cluster.")
-			return updateIgnored, nil
+			logger.V(logs.LogDebug).Info("Cluster is paused and maxUpdate is set. Defer this cluster.")
+			return updateDeferred, nil
 		}
 	}
 
@@ -856,17 +877,65 @@ func updateClusterSummaryInstanceForCluster(ctx context.Context, c client.Client
 		return updateThrottled, nil
 	}
 
-	// ClusterProfile does not look at whether Cluster is paused or not.
+	// ClusterProfile does not look at whether Cluster is paused or not (when maxUpdate is not set).
 	// If a Cluster exists and it is a match, ClusterSummary is created (and ClusterSummary.Spec kept in sync if mode is
 	// continuous).
 	// ClusterSummary won't program cluster in paused state.
-	err = patchClusterSummary(ctx, c, profileScope, cluster, logger)
+	return updateDone, syncClusterSummary(ctx, c, profileScope, cluster, logger)
+}
+
+// syncClusterSummary creates or updates the ClusterSummary for the cluster, and tracks whether it failed
+func syncClusterSummary(ctx context.Context, c client.Client, profileScope *scope.ProfileScope,
+	cluster *corev1.ObjectReference, logger logr.Logger) error {
+
+	err := patchClusterSummary(ctx, c, profileScope, cluster, logger)
 	if err != nil {
 		profileScope.SetFailedClusters(cluster, err)
 	} else {
 		profileScope.ClearFailedClusters(cluster)
 	}
-	return updateDone, err
+	return err
+}
+
+// updateClusterSummariesOfPausedClusters creates or updates the ClusterSummary of each paused cluster
+// (only paused clusters deferred because maxUpdate is set are passed). This is done only once no other
+// cluster is being updated, so the new configuration reaches clusters that are not paused first.
+// The ClusterSummaries of paused clusters are not tracked in UpdatingClusters: nothing is deployed
+// to them, so they would never be provisioned.
+func updateClusterSummariesOfPausedClusters(ctx context.Context, c client.Client, profileScope *scope.ProfileScope,
+	pausedClusters []corev1.ObjectReference, updatingClusters *libsveltosset.Set) error {
+
+	if len(pausedClusters) == 0 {
+		return nil
+	}
+
+	if updatingClusters.Len() != 0 {
+		return fmt.Errorf("%d clusters still being updated. Paused clusters are updated afterwards",
+			updatingClusters.Len())
+	}
+
+	clusterSummaryDeleted := false
+	for i := range pausedClusters {
+		cluster := &pausedClusters[i]
+		logger := profileScope.WithValues("cluster",
+			fmt.Sprintf("%s:%s/%s", cluster.Kind, cluster.Namespace, cluster.Name))
+
+		err := syncClusterSummary(ctx, c, profileScope, cluster, logger)
+		if err != nil {
+			var clusterSummaryDeletedError *ClusterSummaryDeletedError
+			if errors.As(err, &clusterSummaryDeletedError) {
+				clusterSummaryDeleted = true
+				continue
+			}
+			return err
+		}
+	}
+
+	if clusterSummaryDeleted {
+		return fmt.Errorf("some clusterSummaries are being deleted. Must reconcile again")
+	}
+
+	return nil
 }
 
 func patchClusterSummary(ctx context.Context, c client.Client, profileScope *scope.ProfileScope,

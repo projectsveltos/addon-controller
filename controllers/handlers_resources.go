@@ -564,20 +564,36 @@ func pullModeUndeployResources(ctx context.Context, c client.Client, clusterSumm
 func resourcesHash(ctx context.Context, c client.Client, clusterSummary *configv1beta1.ClusterSummary,
 	logger logr.Logger) ([]byte, error) {
 
+	hash, _, err := resourcesConfiguration(ctx, c, clusterSummary, logger)
+	return hash, err
+}
+
+// resourcesConfiguration returns the hash of all the ClusterSummary referenced ResourceRefs, and the
+// hash of each one of the resources it was computed from. The latter is what tells, when the former
+// changes, which resource changed.
+func resourcesConfiguration(ctx context.Context, c client.Client, clusterSummary *configv1beta1.ClusterSummary,
+	logger logr.Logger) ([]byte, []configv1beta1.ReferenceHash, error) {
+
 	config, err := getClusterProfileSpecHash(ctx, clusterSummary, logger)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+
+	templateReferences, err := getTemplateResourceReferenceHashes(ctx, clusterSummary)
+	if err != nil {
+		return nil, nil, err
+	}
+	references := templateReferences
 
 	c, err = getReferenceClient(c, clusterSummary)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	sortedPolicyRefs := getSortedPolicyRefs(clusterSummary.Spec.ClusterProfileSpec.PolicyRefs)
 	raw, err := json.Marshal(sortedPolicyRefs)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	hash := sha256.Sum256(raw)
 	config += hex.EncodeToString((hash[:]))
@@ -594,28 +610,35 @@ func resourcesHash(ctx context.Context, c client.Client, clusterSummary *configv
 			configmap := &corev1.ConfigMap{}
 			err = c.Get(ctx, types.NamespacedName{Namespace: reference.Namespace, Name: reference.Name}, configmap)
 			if err == nil {
-				config += getConfigMapHash(configmap)
+				content := getConfigMapHash(configmap)
+				config += content
 				config += fmt.Sprintf("%d", referencedObjectTiers[*reference])
+				references = append(references, newReferenceHash(configv1beta1.ReferenceSourcePolicyRef, reference, content))
 			}
 		} else if reference.Kind == string(libsveltosv1beta1.SecretReferencedResourceKind) {
 			secret := &corev1.Secret{}
 			err = c.Get(ctx, types.NamespacedName{Namespace: reference.Namespace, Name: reference.Name}, secret)
 			if err == nil {
-				config += getSecretHash(secret)
+				content := getSecretHash(secret)
+				config += content
 				config += fmt.Sprintf("%d", referencedObjectTiers[*reference])
+				references = append(references, newReferenceHash(configv1beta1.ReferenceSourcePolicyRef, reference, content))
 			}
 		} else {
 			var source client.Object
 			source, err = getSource(ctx, c, reference.Namespace, reference.Name, reference.Kind)
 			if err == nil && source != nil {
+				content := ""
 				s := source.(sourcev1.Source)
 				if s.GetArtifact() != nil {
-					config += s.GetArtifact().Revision
+					content += s.GetArtifact().Revision
 				}
 				if source.GetAnnotations() != nil {
-					config += getDataSectionHash(source.GetAnnotations())
+					content += getDataSectionHash(source.GetAnnotations())
 				}
+				config += content
 				config += fmt.Sprintf("%d", referencedObjectTiers[*reference])
+				references = append(references, newReferenceHash(configv1beta1.ReferenceSourcePolicyRef, reference, content))
 			}
 		}
 		if err != nil {
@@ -626,32 +649,46 @@ func resourcesHash(ctx context.Context, c client.Client, clusterSummary *configv
 			}
 			logger.Error(err, fmt.Sprintf("failed to get %s %s/%s",
 				reference.Kind, reference.Namespace, reference.Name))
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
-	for i := range clusterSummary.Spec.ClusterProfileSpec.ValidateHealths {
-		h := &clusterSummary.Spec.ClusterProfileSpec.ValidateHealths[i]
-		if h.FeatureID == libsveltosv1beta1.FeatureResources {
-			raw, err := json.Marshal(h)
-			if err != nil {
-				return nil, err
-			}
-
-			hash := sha256.Sum256(raw)
-			config += hex.EncodeToString((hash[:]))
-		}
+	validateHealthsHash, err := getResourcesValidateHealthsHash(clusterSummary)
+	if err != nil {
+		return nil, nil, err
 	}
+	config += validateHealthsHash
 
+	// The content of resources fetched from a URL is part of the hash but is not itemized: the URL
+	// might carry credentials and must not end up in the status.
 	urlHash, err := urlPolicyRefsHash(ctx, clusterSummary, logger)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	config += urlHash
 
 	h := sha256.New()
 	h.Write([]byte(config))
-	return h.Sum(nil), nil
+	return h.Sum(nil), references, nil
+}
+
+// getResourcesValidateHealthsHash returns the hash of the ValidateHealths applying to the Resources feature
+func getResourcesValidateHealthsHash(clusterSummary *configv1beta1.ClusterSummary) (string, error) {
+	result := ""
+	for i := range clusterSummary.Spec.ClusterProfileSpec.ValidateHealths {
+		h := &clusterSummary.Spec.ClusterProfileSpec.ValidateHealths[i]
+		if h.FeatureID == libsveltosv1beta1.FeatureResources {
+			raw, err := json.Marshal(h)
+			if err != nil {
+				return "", err
+			}
+
+			hash := sha256.Sum256(raw)
+			result += hex.EncodeToString((hash[:]))
+		}
+	}
+
+	return result, nil
 }
 
 // urlPolicyRefsHash fetches each URL-based PolicyRef and returns a hash string

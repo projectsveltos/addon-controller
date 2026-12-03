@@ -367,9 +367,24 @@ func undeployKustomizeRefs(ctx context.Context, c client.Client,
 func kustomizationHash(ctx context.Context, c client.Client, clusterSummary *configv1beta1.ClusterSummary,
 	logger logr.Logger) ([]byte, error) {
 
+	hash, _, err := kustomizationConfiguration(ctx, c, clusterSummary, logger)
+	return hash, err
+}
+
+// kustomizationConfiguration returns the hash of the ClusterSummary KustomizationRefs, and the hash of
+// each one of the resources it was computed from. The latter is what tells, when the former changes,
+// which resource changed.
+func kustomizationConfiguration(ctx context.Context, c client.Client, clusterSummary *configv1beta1.ClusterSummary,
+	logger logr.Logger) ([]byte, []configv1beta1.ReferenceHash, error) {
+
 	config, err := getClusterProfileSpecHash(ctx, clusterSummary, logger)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+
+	references, err := getTemplateResourceReferenceHashes(ctx, clusterSummary)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	h := sha256.New()
@@ -377,7 +392,7 @@ func kustomizationHash(ctx context.Context, c client.Client, clusterSummary *con
 	sortedKustomizationRefs := getSortedKustomizationRefs(clusterSummary.Spec.ClusterProfileSpec.KustomizationRefs)
 	raw, err := json.Marshal(sortedKustomizationRefs)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	hash := sha256.Sum256(raw)
 	config += hex.EncodeToString((hash[:]))
@@ -385,16 +400,16 @@ func kustomizationHash(ctx context.Context, c client.Client, clusterSummary *con
 	clusterObjects, err := fetchClusterObjects(ctx, getManagementClusterConfig(), getManagementClusterClient(),
 		clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName, clusterSummary.Spec.ClusterType, logger)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	for i := range sortedKustomizationRefs {
 		kustomizationRef := &sortedKustomizationRefs[i]
 
-		result, err := getHashFromKustomizationRef(ctx, c, clusterSummary,
+		result, referencedObject, err := getHashFromKustomizationRef(ctx, c, clusterSummary,
 			kustomizationRef, logger)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if result == nil {
 			continue
@@ -407,10 +422,17 @@ func kustomizationHash(ctx context.Context, c client.Client, clusterSummary *con
 		if err != nil {
 			logger.V(logs.LogInfo).Info(
 				fmt.Sprintf("failed to get hash from referenced ConfigMap/Secret in ValuesFrom %v", err))
-			return nil, err
+			return nil, nil, err
 		}
 
 		config += valueFromHash
+
+		// Content fetched from a remote URL is part of the hash but is not itemized: the URL
+		// might carry credentials and must not end up in the status.
+		if referencedObject != nil {
+			references = append(references, newReferenceHash(configv1beta1.ReferenceSourceKustomizationRef,
+				referencedObject, string(result)+valueFromHash))
+		}
 	}
 
 	for i := range clusterSummary.Spec.ClusterProfileSpec.ValidateHealths {
@@ -418,7 +440,7 @@ func kustomizationHash(ctx context.Context, c client.Client, clusterSummary *con
 		if h.FeatureID == libsveltosv1beta1.FeatureKustomize {
 			raw, err := json.Marshal(h)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			hash := sha256.Sum256(raw)
 			config += hex.EncodeToString((hash[:]))
@@ -426,19 +448,20 @@ func kustomizationHash(ctx context.Context, c client.Client, clusterSummary *con
 	}
 
 	h.Write([]byte(config))
-	return h.Sum(nil), nil
+	return h.Sum(nil), references, nil
 }
 
 func getHashFromKustomizationRef(ctx context.Context, c client.Client, clusterSummary *configv1beta1.ClusterSummary,
-	kustomizationRef *configv1beta1.KustomizationRef, logger logr.Logger) ([]byte, error) {
+	kustomizationRef *configv1beta1.KustomizationRef, logger logr.Logger) ([]byte, *corev1.ObjectReference, error) {
 
 	if kustomizationRef.RemoteURL != nil {
-		return getHashFromRemoteKustomizeURL(ctx, kustomizationRef.RemoteURL, clusterSummary, logger)
+		hash, err := getHashFromRemoteKustomizeURL(ctx, kustomizationRef.RemoteURL, clusterSummary, logger)
+		return hash, nil, err
 	}
 
 	c, err := getReferenceClient(c, clusterSummary)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	var result string
@@ -448,7 +471,7 @@ func getHashFromKustomizationRef(ctx context.Context, c client.Client, clusterSu
 		logger.V(logs.LogInfo).Info(fmt.Sprintf("failed to instantiate namespace for %s: %v",
 			kustomizationRef.Namespace, err))
 		// Ignore template instantiation error
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	name, err := libsveltostemplate.GetReferenceResourceName(ctx, c, clusterSummary.Spec.ClusterNamespace,
@@ -457,37 +480,37 @@ func getHashFromKustomizationRef(ctx context.Context, c client.Client, clusterSu
 		logger.V(logs.LogInfo).Info(fmt.Sprintf("failed to instantiate name for %s: %v",
 			kustomizationRef.Name, err))
 		// Ignore template instantiation error
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	if kustomizationRef.Kind == string(libsveltosv1beta1.ConfigMapReferencedResourceKind) {
 		configMap, err := getConfigMap(ctx, c, types.NamespacedName{Namespace: namespace, Name: name})
 		if err != nil {
 			logger.V(logs.LogInfo).Info(fmt.Sprintf("failed to get ConfigMap %v", err))
-			return nil, err
+			return nil, nil, err
 		}
 		if configMap == nil {
-			return nil, nil
+			return nil, nil, nil
 		}
 		result += getConfigMapHash(configMap)
 	} else if kustomizationRef.Kind == string(libsveltosv1beta1.SecretReferencedResourceKind) {
 		secret, err := getSecret(ctx, c, types.NamespacedName{Namespace: namespace, Name: name})
 		if err != nil {
 			logger.V(logs.LogInfo).Info(fmt.Sprintf("failed to get Secret %v", err))
-			return nil, err
+			return nil, nil, err
 		}
 		if secret == nil {
-			return nil, nil
+			return nil, nil, nil
 		}
 		result += getSecretHash(secret)
 	} else {
 		source, err := getSource(ctx, c, namespace, name, kustomizationRef.Kind)
 		if err != nil {
 			logger.V(logs.LogInfo).Info(fmt.Sprintf("failed to get source %v", err))
-			return nil, err
+			return nil, nil, err
 		}
 		if source == nil {
-			return nil, nil
+			return nil, nil, nil
 		}
 		s := source.(sourcev1.Source)
 		if s.GetArtifact() != nil {
@@ -498,7 +521,8 @@ func getHashFromKustomizationRef(ctx context.Context, c client.Client, clusterSu
 		}
 	}
 
-	return []byte(result), nil
+	referencedObject := &corev1.ObjectReference{Kind: kustomizationRef.Kind, Namespace: namespace, Name: name}
+	return []byte(result), referencedObject, nil
 }
 
 // getHashFromRemoteKustomizeURL fetches the content referenced by a KustomizationRef's

@@ -17,6 +17,7 @@ limitations under the License.
 package scope
 
 import (
+	"bytes"
 	"context"
 
 	"github.com/go-logr/logr"
@@ -70,6 +71,16 @@ type ClusterSummaryScope struct {
 	Profile        client.Object
 	ClusterSummary *configv1beta1.ClusterSummary
 	controllerName string
+
+	// stagedReferences holds, per feature, the ReferenceHashes computed together with a configuration hash
+	// but not yet recorded in the status. See StageReferenceHashes.
+	stagedReferences map[libsveltosv1beta1.FeatureID]stagedReferenceHashes
+}
+
+// stagedReferenceHashes are the ReferenceHashes computed together with hash
+type stagedReferenceHashes struct {
+	hash       []byte
+	references []configv1beta1.ReferenceHash
 }
 
 // PatchObject persists the cluster configuration and status.
@@ -101,26 +112,69 @@ func (s *ClusterSummaryScope) initializeFeatureStatusSummary() {
 	}
 }
 
+// StageReferenceHashes remembers the ReferenceHashes computed together with hash, the hash of the
+// configuration of the feature. SetFeatureStatus records them, with the hash, when it stores that
+// same hash. Staging them, instead of passing them to SetFeatureStatus, keeps the references always
+// consistent with the hash they were computed from.
+func (s *ClusterSummaryScope) StageReferenceHashes(featureID libsveltosv1beta1.FeatureID, hash []byte,
+	references []configv1beta1.ReferenceHash) {
+
+	if s.stagedReferences == nil {
+		s.stagedReferences = make(map[libsveltosv1beta1.FeatureID]stagedReferenceHashes)
+	}
+	s.stagedReferences[featureID] = stagedReferenceHashes{hash: hash, references: references}
+}
+
+// syncReferenceHashes makes the ReferenceHashes of featureSummary consistent with its Hash, which is
+// being changed from previousHash. They are replaced by the staged ones if those were computed from the
+// hash being stored. Otherwise they are dropped if the hash changed: they describe a configuration
+// that is not the one the hash is about anymore.
+func (s *ClusterSummaryScope) syncReferenceHashes(featureSummary *configv1beta1.FeatureSummary, previousHash []byte) {
+	staged, ok := s.stagedReferences[featureSummary.FeatureID]
+	if ok && len(staged.hash) != 0 && bytes.Equal(staged.hash, featureSummary.Hash) {
+		featureSummary.ReferenceHashes = staged.references
+		featureSummary.ReferencesRecorded = true
+		return
+	}
+
+	if !bytes.Equal(previousHash, featureSummary.Hash) {
+		featureSummary.ReferenceHashes = nil
+		featureSummary.ReferencesRecorded = false
+	}
+}
+
+// updateFeatureSummary sets status and hash of an existing FeatureSummary
+func (s *ClusterSummaryScope) updateFeatureSummary(featureSummary *configv1beta1.FeatureSummary,
+	status libsveltosv1beta1.FeatureStatus, hash []byte, failed *bool) {
+
+	previousHash := featureSummary.Hash
+	featureSummary.Status = status
+	featureSummary.Hash = hash
+	s.syncReferenceHashes(featureSummary, previousHash)
+
+	// In DryRun mode we always get an error back. Do not increase ConsecutiveFailures
+	if s.ClusterSummary.Spec.ClusterProfileSpec.SyncMode == configv1beta1.SyncModeDryRun || failed == nil {
+		return
+	}
+
+	if *failed {
+		featureSummary.ConsecutiveFailures++
+	} else {
+		featureSummary.ConsecutiveFailures = 0
+	}
+}
+
 // SetFeatureStatus sets the feature status.
 func (s *ClusterSummaryScope) SetFeatureStatus(featureID libsveltosv1beta1.FeatureID,
 	status libsveltosv1beta1.FeatureStatus, hash []byte, failed *bool) {
 
 	for i := range s.ClusterSummary.Status.FeatureSummaries {
-		if s.ClusterSummary.Status.FeatureSummaries[i].FeatureID == featureID {
-			s.ClusterSummary.Status.FeatureSummaries[i].Status = status
-			s.ClusterSummary.Status.FeatureSummaries[i].Hash = hash
-			if s.ClusterSummary.Spec.ClusterProfileSpec.SyncMode != configv1beta1.SyncModeDryRun {
-				// In DryRun mode we always get an error back. Do not increase ConsecutiveFailures
-				if failed != nil {
-					if *failed {
-						s.ClusterSummary.Status.FeatureSummaries[i].ConsecutiveFailures++
-					} else {
-						s.ClusterSummary.Status.FeatureSummaries[i].ConsecutiveFailures = 0
-					}
-				}
-			}
-			return
+		if s.ClusterSummary.Status.FeatureSummaries[i].FeatureID != featureID {
+			continue
 		}
+
+		s.updateFeatureSummary(&s.ClusterSummary.Status.FeatureSummaries[i], status, hash, failed)
+		return
 	}
 
 	s.initializeFeatureStatusSummary()
@@ -130,15 +184,15 @@ func (s *ClusterSummaryScope) SetFeatureStatus(featureID libsveltosv1beta1.Featu
 		consecutiveFailures = 1
 	}
 
-	s.ClusterSummary.Status.FeatureSummaries = append(
-		s.ClusterSummary.Status.FeatureSummaries,
-		configv1beta1.FeatureSummary{
-			FeatureID:           featureID,
-			Status:              status,
-			Hash:                hash,
-			ConsecutiveFailures: consecutiveFailures,
-		},
-	)
+	featureSummary := configv1beta1.FeatureSummary{
+		FeatureID:           featureID,
+		Status:              status,
+		Hash:                hash,
+		ConsecutiveFailures: consecutiveFailures,
+	}
+	s.syncReferenceHashes(&featureSummary, nil)
+
+	s.ClusterSummary.Status.FeatureSummaries = append(s.ClusterSummary.Status.FeatureSummaries, featureSummary)
 }
 
 // ResetConsecutiveFailures reset status consecutiveFailures

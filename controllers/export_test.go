@@ -93,6 +93,7 @@ var (
 	UndeployFeature                      = (*ClusterSummaryReconciler).undeployFeature
 	GetCurrentReferences                 = (*ClusterSummaryReconciler).getCurrentReferences
 	IsPaused                             = (*ClusterSummaryReconciler).isPaused
+	UpdatePendingFeatures                = (*ClusterSummaryReconciler).updatePendingFeatures
 	IsReady                              = (*ClusterSummaryReconciler).isReady
 	ShouldReconcile                      = (*ClusterSummaryReconciler).shouldReconcile
 	UpdateChartMap                       = (*ClusterSummaryReconciler).updateChartMap
@@ -174,11 +175,13 @@ var (
 	AdjustNamespace     = adjustNamespace
 
 	ResourcesHash                 = resourcesHash
+	ResourcesConfiguration        = resourcesConfiguration
 	GetResourceRefs               = getResourceRefs
 	PersistResourceReportsOnError = persistResourceReportsOnError
 
 	UndeployKustomizeRefs             = undeployKustomizeRefs
 	KustomizationHash                 = kustomizationHash
+	KustomizationConfiguration        = kustomizationConfiguration
 	GetKustomizeReferenceResourceHash = getKustomizeReferenceResourceHash
 	GetHashFromRemoteKustomizeURL     = getHashFromRemoteKustomizeURL
 	PrepareFileSystemWithRemoteURL    = prepareFileSystemWithRemoteURL

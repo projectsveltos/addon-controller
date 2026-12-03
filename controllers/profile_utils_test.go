@@ -1204,7 +1204,7 @@ var _ = Describe("Profile: Reconciler", func() {
 		Expect(len(clusterSummaryList.Items)).To(Equal(0))
 	})
 
-	It("updateClusterSummaries does not create ClusterSummary for matching Paused Cluster", func() {
+	It("updateClusterSummaries creates ClusterSummary for a matching paused Cluster when MaxUpdate is set and no other cluster is updating", func() {
 		maxUpdate := int32(3)
 		clusterProfile.Spec.MaxUpdate = &intstr.IntOrString{Type: intstr.Int, IntVal: maxUpdate}
 		clusterProfile.Status.MatchingClusterRefs = []corev1.ObjectReference{
@@ -1240,9 +1240,15 @@ var _ = Describe("Profile: Reconciler", func() {
 		err = controllers.UpdateClusterSummaries(context.TODO(), c, clusterProfileScope)
 		Expect(err).To(BeNil())
 
+		// ClusterSummary is created so what is pending is visible. Nothing is deployed as cluster is paused.
 		clusterSummaryList := &configv1beta1.ClusterSummaryList{}
 		Expect(c.List(context.TODO(), clusterSummaryList)).To(BeNil())
-		Expect(len(clusterSummaryList.Items)).To(Equal(0))
+		Expect(clusterSummaryList.Items).To(HaveLen(1))
+		Expect(clusterSummaryList.Items[0].Spec.ClusterName).To(Equal(matchingCluster.Name))
+
+		// A paused cluster is never tracked as being updated
+		Expect(clusterProfile.Status.UpdatingClusters.Clusters).To(BeEmpty())
+		Expect(clusterProfile.Status.UpdatedClusters.Clusters).To(BeEmpty())
 	})
 
 	It("updateClusterSummaries does not let a paused cluster hold the only maxUpdate slot", func() {
@@ -1286,7 +1292,9 @@ var _ = Describe("Profile: Reconciler", func() {
 		})
 		Expect(err).To(BeNil())
 
-		Expect(controllers.UpdateClusterSummaries(context.TODO(), c, clusterProfileScope)).To(Succeed())
+		// Cluster which is not paused takes the slot. Paused cluster has to wait for it: reports
+		// the paused cluster is not updated yet
+		Expect(controllers.UpdateClusterSummaries(context.TODO(), c, clusterProfileScope)).ToNot(Succeed())
 
 		// Only the cluster which is not paused gets a ClusterSummary
 		clusterSummaryList := &configv1beta1.ClusterSummaryList{}
@@ -1298,6 +1306,95 @@ var _ = Describe("Profile: Reconciler", func() {
 		for _, cluster := range clusterProfile.Status.UpdatingClusters.Clusters {
 			Expect(cluster.Name).ToNot(Equal(matchingCluster.Name))
 		}
+
+		// ClusterSummary of the cluster not paused is provisioned (profile has nothing to deploy), so
+		// paused cluster gets updated too
+		Expect(controllers.UpdateClusterSummaries(context.TODO(), c, clusterProfileScope)).To(Succeed())
+
+		Expect(c.List(context.TODO(), clusterSummaryList)).To(Succeed())
+		Expect(clusterSummaryList.Items).To(HaveLen(2))
+
+		// Nothing left to update: lists are reset. Paused cluster never took a slot
+		Expect(clusterProfile.Status.UpdatingClusters.Clusters).To(BeEmpty())
+		Expect(clusterProfile.Status.UpdatedClusters.Clusters).To(BeEmpty())
+	})
+
+	It("updateClusterSummaries updates paused clusters only once clusters not paused are provisioned", func() {
+		clusterProfile.Spec.MaxUpdate = &intstr.IntOrString{Type: intstr.Int, IntVal: 1}
+		clusterProfile.Spec.HelmCharts = []configv1beta1.HelmChart{
+			{RepositoryURL: randomString(), ChartName: randomString(), ChartVersion: randomString(),
+				ReleaseName: randomString(), ReleaseNamespace: randomString()},
+		}
+		pausedClusterRef := corev1.ObjectReference{
+			Namespace:  matchingCluster.Namespace,
+			Name:       matchingCluster.Name,
+			Kind:       clusterKind,
+			APIVersion: clusterv1.GroupVersion.String(),
+		}
+		activeClusterRef := corev1.ObjectReference{
+			Namespace:  nonMatchingCluster.Namespace,
+			Name:       nonMatchingCluster.Name,
+			Kind:       clusterKind,
+			APIVersion: clusterv1.GroupVersion.String(),
+		}
+		clusterProfile.Status.MatchingClusterRefs = []corev1.ObjectReference{pausedClusterRef, activeClusterRef}
+
+		initialized := true
+		paused := true
+		matchingCluster.Status.Initialization.ControlPlaneInitialized = &initialized
+		matchingCluster.Spec.Paused = &paused
+		nonMatchingCluster.Status.Initialization.ControlPlaneInitialized = &initialized
+		nonMatchingCluster.Status.Conditions = matchingCluster.Status.Conditions
+
+		initObjects := []client.Object{
+			clusterProfile,
+			nonMatchingCluster,
+			matchingCluster,
+		}
+
+		c := fake.NewClientBuilder().WithScheme(scheme).
+			WithStatusSubresource(append(initObjects, &configv1beta1.ClusterSummary{})...).
+			WithObjects(initObjects...).Build()
+
+		clusterProfileScope, err := scope.NewProfileScope(scope.ProfileScopeParams{
+			Client:         c,
+			Logger:         logger,
+			Profile:        clusterProfile,
+			ControllerName: testControllerNameProfile,
+		})
+		Expect(err).To(BeNil())
+
+		// Cluster not paused is updated. It cannot be provisioned yet: paused cluster must wait
+		Expect(controllers.UpdateClusterSummaries(context.TODO(), c, clusterProfileScope)).ToNot(Succeed())
+		clusterSummaryList := &configv1beta1.ClusterSummaryList{}
+		Expect(c.List(context.TODO(), clusterSummaryList)).To(Succeed())
+		Expect(clusterSummaryList.Items).To(HaveLen(1))
+		Expect(clusterSummaryList.Items[0].Spec.ClusterName).To(Equal(activeClusterRef.Name))
+		Expect(clusterProfile.Status.UpdatingClusters.Clusters).To(HaveLen(1))
+
+		// Still not provisioned: paused cluster keeps waiting
+		Expect(controllers.UpdateClusterSummaries(context.TODO(), c, clusterProfileScope)).ToNot(Succeed())
+		Expect(c.List(context.TODO(), clusterSummaryList)).To(Succeed())
+		Expect(clusterSummaryList.Items).To(HaveLen(1))
+
+		By("Marking the ClusterSummary of the cluster not paused as provisioned")
+		activeClusterSummary := &clusterSummaryList.Items[0]
+		activeClusterSummary.Status.FeatureSummaries = []configv1beta1.FeatureSummary{
+			{FeatureID: libsveltosv1beta1.FeatureHelm, Status: libsveltosv1beta1.FeatureStatusProvisioned},
+		}
+		Expect(c.Status().Update(context.TODO(), activeClusterSummary)).To(Succeed())
+
+		Expect(controllers.UpdateClusterSummaries(context.TODO(), c, clusterProfileScope)).To(Succeed())
+
+		By("Verifying ClusterSummary for the paused cluster is now created with the profile spec")
+		Expect(c.List(context.TODO(), clusterSummaryList)).To(Succeed())
+		Expect(clusterSummaryList.Items).To(HaveLen(2))
+		for i := range clusterSummaryList.Items {
+			Expect(clusterSummaryList.Items[i].Spec.ClusterProfileSpec.HelmCharts).To(HaveLen(1))
+		}
+
+		// Paused cluster never took a slot
+		Expect(clusterProfile.Status.UpdatingClusters.Clusters).To(BeEmpty())
 	})
 
 	It("updateClusterSummaries creates ClusterSummary for each matching CAPI Cluster", func() {

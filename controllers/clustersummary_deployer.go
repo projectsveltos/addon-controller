@@ -60,17 +60,19 @@ func startDriftDetectionInMgmtCluster(o deployer.Options) bool {
 	return runInMgtmCluster
 }
 
-type getCurrentHash func(ctx context.Context, c client.Client, clusterSummary *configv1beta1.ClusterSummary,
-	logger logr.Logger) ([]byte, error)
+// getCurrentConfiguration returns the hash of the current configuration of a feature, and the hash of each
+// one of the resources the configuration depends on.
+type getCurrentConfiguration func(ctx context.Context, c client.Client, clusterSummary *configv1beta1.ClusterSummary,
+	logger logr.Logger) (hash []byte, references []configv1beta1.ReferenceHash, err error)
 
 type getPolicyRefs func(clusterSummary *configv1beta1.ClusterSummary) []configv1beta1.PolicyRef
 
 type feature struct {
-	id          libsveltosv1beta1.FeatureID
-	currentHash getCurrentHash
-	deploy      deployer.RequestHandler
-	undeploy    deployer.RequestHandler
-	getRefs     getPolicyRefs
+	id                   libsveltosv1beta1.FeatureID
+	currentConfiguration getCurrentConfiguration
+	deploy               deployer.RequestHandler
+	undeploy             deployer.RequestHandler
+	getRefs              getPolicyRefs
 }
 
 func (r *ClusterSummaryReconciler) deployFeature(ctx context.Context, clusterSummaryScope *scope.ClusterSummaryScope,
@@ -99,7 +101,7 @@ func (r *ClusterSummaryReconciler) deployFeature(ctx context.Context, clusterSum
 	}
 
 	// Get hash of current configuration (at this very precise moment)
-	currentHash, err := f.currentHash(ctx, r.Client, clusterSummary, logger)
+	currentHash, references, err := f.currentConfiguration(ctx, r.Client, clusterSummary, logger)
 	if err != nil {
 		var nrErr *configv1beta1.NonRetriableError
 		if !errors.As(err, &nrErr) && !apierrors.IsNotFound(err) {
@@ -108,6 +110,8 @@ func (r *ClusterSummaryReconciler) deployFeature(ctx context.Context, clusterSum
 			return err
 		}
 	}
+	// Whenever currentHash is recorded in the status, so are the references it was computed from
+	clusterSummaryScope.StageReferenceHashes(f.id, currentHash, references)
 	storedHash := r.getHash(clusterSummaryScope, f.id)
 
 	isConfigSame := reflect.DeepEqual(storedHash, currentHash)

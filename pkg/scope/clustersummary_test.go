@@ -494,4 +494,94 @@ var _ = Describe("ClusterSummaryScope", func() {
 		scope.SetDependenciesMessage(nil)
 		Expect(clusterSummary.Status.Dependencies).To(BeNil())
 	})
+
+	Context("reference hashes", func() {
+		var clusterSummaryScope *scope.ClusterSummaryScope
+		var references []configv1beta1.ReferenceHash
+
+		BeforeEach(func() {
+			var err error
+			clusterSummaryScope, err = scope.NewClusterSummaryScope(&scope.ClusterSummaryScopeParams{
+				Client:         c,
+				Profile:        clusterProfile,
+				ClusterSummary: clusterSummary,
+				Logger:         textlogger.NewLogger(textlogger.NewConfig()),
+			})
+			Expect(err).ToNot(HaveOccurred())
+
+			references = []configv1beta1.ReferenceHash{
+				{
+					Source: configv1beta1.ReferenceSourcePolicyRef, Kind: "ConfigMap",
+					Namespace: randomString(), Name: randomString(), Hash: "0a1b2c3d",
+				},
+			}
+		})
+
+		setStatus := func(hash []byte) {
+			failed := false
+			clusterSummaryScope.SetFeatureStatus(libsveltosv1beta1.FeatureResources,
+				libsveltosv1beta1.FeatureStatusProvisioned, hash, &failed)
+		}
+
+		It("records the staged references when the hash they were computed from is stored", func() {
+			hash := []byte(randomString())
+			clusterSummaryScope.StageReferenceHashes(libsveltosv1beta1.FeatureResources, hash, references)
+
+			setStatus(hash)
+
+			Expect(clusterSummary.Status.FeatureSummaries).To(HaveLen(1))
+			Expect(clusterSummary.Status.FeatureSummaries[0].ReferenceHashes).To(Equal(references))
+			Expect(clusterSummary.Status.FeatureSummaries[0].ReferencesRecorded).To(BeTrue())
+		})
+
+		It("records that the feature depends on nothing when no reference was staged for a hash", func() {
+			hash := []byte(randomString())
+			clusterSummaryScope.StageReferenceHashes(libsveltosv1beta1.FeatureResources, hash, nil)
+
+			setStatus(hash)
+
+			Expect(clusterSummary.Status.FeatureSummaries[0].ReferenceHashes).To(BeEmpty())
+			Expect(clusterSummary.Status.FeatureSummaries[0].ReferencesRecorded).To(BeTrue())
+		})
+
+		It("does not record references when none was staged", func() {
+			setStatus([]byte(randomString()))
+
+			Expect(clusterSummary.Status.FeatureSummaries[0].ReferenceHashes).To(BeEmpty())
+			Expect(clusterSummary.Status.FeatureSummaries[0].ReferencesRecorded).To(BeFalse())
+		})
+
+		It("does not record references staged for a different hash", func() {
+			clusterSummaryScope.StageReferenceHashes(libsveltosv1beta1.FeatureResources, []byte(randomString()), references)
+
+			setStatus([]byte(randomString()))
+
+			Expect(clusterSummary.Status.FeatureSummaries[0].ReferenceHashes).To(BeEmpty())
+			Expect(clusterSummary.Status.FeatureSummaries[0].ReferencesRecorded).To(BeFalse())
+		})
+
+		It("keeps the references while the hash does not change", func() {
+			hash := []byte(randomString())
+			clusterSummaryScope.StageReferenceHashes(libsveltosv1beta1.FeatureResources, hash, references)
+			setStatus(hash)
+
+			// Status updated (for instance deployment in progress) without staging references again
+			provisioning := libsveltosv1beta1.FeatureStatusProvisioning
+			clusterSummaryScope.SetFeatureStatus(libsveltosv1beta1.FeatureResources, provisioning, hash, nil)
+
+			Expect(clusterSummary.Status.FeatureSummaries[0].ReferenceHashes).To(Equal(references))
+			Expect(clusterSummary.Status.FeatureSummaries[0].ReferencesRecorded).To(BeTrue())
+		})
+
+		It("drops the references when the hash changes without new references", func() {
+			hash := []byte(randomString())
+			clusterSummaryScope.StageReferenceHashes(libsveltosv1beta1.FeatureResources, hash, references)
+			setStatus(hash)
+
+			setStatus(nil)
+
+			Expect(clusterSummary.Status.FeatureSummaries[0].ReferenceHashes).To(BeEmpty())
+			Expect(clusterSummary.Status.FeatureSummaries[0].ReferencesRecorded).To(BeFalse())
+		})
+	})
 })

@@ -360,6 +360,7 @@ var (
 	FindRemovedCRDVersions = findRemovedCRDVersions
 	WithRestConfig         = withRestConfig
 	GetHelmUpgradeClient   = getHelmUpgradeClient
+	GetHelmUninstallClient = getHelmUninstallClient
 )
 
 type (

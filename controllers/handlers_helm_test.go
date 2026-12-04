@@ -3333,6 +3333,42 @@ var _ = Describe("getHelmUpgradeClient Force", func() {
 	})
 })
 
+var _ = Describe("getHelmUninstallClient forceDisableHooks", func() {
+	It("disables hooks when forceDisableHooks is true, even if the chart wants hooks enabled", func() {
+		requestedChart := &configv1beta1.HelmChart{
+			ReleaseName:      randomString(),
+			ReleaseNamespace: randomString(),
+			Options: &configv1beta1.HelmOptions{
+				DisableHooks: false,
+			},
+		}
+
+		uninstallClient := controllers.GetHelmUninstallClient(requestedChart, &action.Configuration{}, true)
+
+		Expect(uninstallClient.DisableHooks).To(BeTrue())
+	})
+
+	It("respects the chart's own DisableHooks setting when forceDisableHooks is false", func() {
+		requestedChart := &configv1beta1.HelmChart{
+			ReleaseName:      randomString(),
+			ReleaseNamespace: randomString(),
+			Options: &configv1beta1.HelmOptions{
+				DisableHooks: false,
+			},
+		}
+
+		uninstallClient := controllers.GetHelmUninstallClient(requestedChart, &action.Configuration{}, false)
+
+		Expect(uninstallClient.DisableHooks).To(BeFalse())
+	})
+
+	It("still disables hooks when forceDisableHooks is true and requestedChart is nil", func() {
+		uninstallClient := controllers.GetHelmUninstallClient(nil, &action.Configuration{}, true)
+
+		Expect(uninstallClient.DisableHooks).To(BeTrue())
+	})
+})
+
 var _ = Describe("getCRDObjects", func() {
 	newChartWithFiles := func(name string, fileNames ...string) *chart.Chart {
 		files := make([]*common.File, 0, len(fileNames))

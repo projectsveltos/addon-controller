@@ -1716,62 +1716,6 @@ var _ = Describe("HandlersUtils", func() {
 		}, timeout, pollingInterval).Should(BeNil())
 	})
 
-	It("addExtraLabels adds extra labels on unstructured", func() {
-		u := &unstructured.Unstructured{}
-		extraLabels := map[string]string{
-			randomString(): randomString(),
-			randomString(): randomString(),
-		}
-
-		controllers.AddExtraLabels(u, extraLabels)
-		labels := u.GetLabels()
-		Expect(labels).ToNot(BeNil())
-		for k := range extraLabels {
-			Expect(labels[k]).To(Equal(extraLabels[k]))
-		}
-
-		// Add extra labels again
-		extraLabels = map[string]string{
-			randomString(): randomString(),
-			randomString(): randomString(),
-		}
-
-		controllers.AddExtraLabels(u, extraLabels)
-		labels = u.GetLabels()
-		Expect(labels).ToNot(BeNil())
-		for k := range extraLabels {
-			Expect(labels[k]).To(Equal(extraLabels[k]))
-		}
-	})
-
-	It("addExtraAnnotations adds extra annotations on unstructured", func() {
-		u := &unstructured.Unstructured{}
-		extraAnnotations := map[string]string{
-			randomString(): randomString(),
-			randomString(): randomString(),
-		}
-
-		controllers.AddExtraAnnotations(u, extraAnnotations)
-		annotations := u.GetAnnotations()
-		Expect(annotations).ToNot(BeNil())
-		for k := range extraAnnotations {
-			Expect(annotations[k]).To(Equal(extraAnnotations[k]))
-		}
-
-		// Add extra annotations again
-		extraAnnotations = map[string]string{
-			randomString(): randomString(),
-			randomString(): randomString(),
-		}
-
-		controllers.AddExtraAnnotations(u, extraAnnotations)
-		annotations = u.GetAnnotations()
-		Expect(annotations).ToNot(BeNil())
-		for k := range extraAnnotations {
-			Expect(annotations[k]).To(Equal(extraAnnotations[k]))
-		}
-	})
-
 	It("adjustNamespace adjusts namespace for both namespaced and cluster wide resources", func() {
 		logger := textlogger.NewLogger(textlogger.NewConfig())
 

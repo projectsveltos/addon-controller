@@ -170,9 +170,7 @@ var (
 	GetClusterScopingAnnotation          = getClusterScopingAnnotation
 	AddStaleResourceScopingAnnotations   = addStaleResourceScopingAnnotations
 
-	AddExtraLabels      = addExtraLabels
-	AddExtraAnnotations = addExtraAnnotations
-	AdjustNamespace     = adjustNamespace
+	AdjustNamespace = adjustNamespace
 
 	ResourcesHash                 = resourcesHash
 	ResourcesConfiguration        = resourcesConfiguration

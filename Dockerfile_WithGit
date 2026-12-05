@@ -21,7 +21,7 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=$BUILDOS GOARCH=$TARGETARCH go build -a -o manager ./cmd
 
 # This is needed to support kustomization that points to a oci/git repo that utilizes remote kustomization references.
-FROM alpine:3.24.4
+FROM alpine:3.25.0
 
 ARG GIT_VERSION=unknown
 ARG GIT_COMMIT=unknown

@@ -62,6 +62,7 @@ import (
 	"github.com/projectsveltos/libsveltos/lib/mgmtagent"
 	"github.com/projectsveltos/libsveltos/lib/patcher"
 	"github.com/projectsveltos/libsveltos/lib/pullmode"
+	"github.com/projectsveltos/libsveltos/lib/roles"
 	libsveltostemplate "github.com/projectsveltos/libsveltos/lib/template"
 )
 
@@ -818,6 +819,52 @@ func getClusterSummaryAdmin(clusterSummary *configv1beta1.ClusterSummary) (names
 	namespace = clusterSummary.Labels[libsveltosv1beta1.ServiceAccountNamespaceLabel]
 	name = clusterSummary.Labels[libsveltosv1beta1.ServiceAccountNameLabel]
 	return
+}
+
+// appendAdminSetters appends to setters the ones identifying the ServiceAccount sveltos-applier impersonates when
+// applying resources on behalf of a tenant admin. Nothing is appended for a platform admin.
+func appendAdminSetters(ctx context.Context, clusterSummary *configv1beta1.ClusterSummary,
+	setters []pullmode.Option) ([]pullmode.Option, error) {
+
+	adminNamespace, adminName := getClusterSummaryAdmin(clusterSummary)
+	if adminName == "" {
+		return setters, nil
+	}
+
+	setters = append(setters, pullmode.WithServiceAccount(adminNamespace, adminName))
+
+	managedClusterNamespace, err := getManagedClusterServiceAccountNamespace(ctx, clusterSummary,
+		adminNamespace, adminName)
+	if err != nil {
+		return nil, err
+	}
+	if managedClusterNamespace != "" {
+		setters = append(setters, pullmode.WithManagedClusterServiceAccountNamespace(managedClusterNamespace))
+	}
+
+	return setters, nil
+}
+
+// getManagedClusterServiceAccountNamespace returns the namespace, in the managed cluster, of the ServiceAccount
+// representing the admin (a ServiceAccount in the management cluster) of the ClusterSummary. sveltos-applier
+// impersonates that ServiceAccount.
+// The namespace is the one chosen by the RoleRequest granting the admin permissions in the cluster. An empty
+// string is returned when there is none: the Sveltos namespace, which sveltos-applier knows, is then used.
+func getManagedClusterServiceAccountNamespace(ctx context.Context, clusterSummary *configv1beta1.ClusterSummary,
+	adminNamespace, adminName string) (string, error) {
+
+	clusterRef := getClusterSummaryClusterRef(clusterSummary)
+	namespace, err := roles.GetServiceAccountNamespaceInManagedCluster(ctx, getManagementClusterClient(),
+		&clusterRef, adminNamespace, adminName, "")
+	if err != nil {
+		if meta.IsNoMatchError(err) {
+			// RoleRequest CRD is not installed: no RoleRequest, so no custom namespace
+			return "", nil
+		}
+		return "", fmt.Errorf("failed to get the ServiceAccount namespace in the managed cluster: %w", err)
+	}
+
+	return namespace, nil
 }
 
 // validateClusterSummaryAdmin verifies the tenant identity carried by the ClusterSummary labels.
@@ -2004,9 +2051,9 @@ func prepareSetters(ctx context.Context, clusterSummary *configv1beta1.ClusterSu
 		setters = append(setters, pullmode.WithSourceStatus(libsveltosv1beta1.SourceStatusActive))
 	}
 
-	adminNamespace, adminName := getClusterSummaryAdmin(clusterSummary)
-	if adminName != "" {
-		setters = append(setters, pullmode.WithServiceAccount(adminNamespace, adminName))
+	setters, err := appendAdminSetters(ctx, clusterSummary, setters)
+	if err != nil {
+		return nil, err
 	}
 
 	setters = append(setters, pullmode.WithRequestorHash(configurationHash))

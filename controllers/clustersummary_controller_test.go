@@ -529,6 +529,15 @@ var _ = Describe("ClustersummaryController", func() {
 		kubeconfigSecret.Data[testValueKey] = []byte("not a valid kubeconfig")
 		Expect(testEnv.Update(context.TODO(), kubeconfigSecret)).To(Succeed())
 
+		// testEnv.Client reads from a cache: the kubeconfig is read through it, so wait until the cache
+		// serves the corrupted one. Otherwise the previous, valid, kubeconfig is used and removal succeeds.
+		Eventually(func() bool {
+			current := &corev1.Secret{}
+			err := testEnv.Get(context.TODO(),
+				types.NamespacedName{Namespace: cluster.Namespace, Name: cluster.Name + kubeconfigPostfix}, current)
+			return err == nil && string(current.Data[testValueKey]) == "not a valid kubeconfig"
+		}, timeout, pollingInterval).Should(BeTrue())
+
 		clusterSummaryScope, err := scope.NewClusterSummaryScope(&scope.ClusterSummaryScopeParams{
 			Client:         testEnv.Client,
 			Logger:         textlogger.NewLogger(textlogger.NewConfig()),

@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -230,6 +231,106 @@ var _ = Describe("HandlersUtils", func() {
 		saNamespace, saName := controllers.GetClusterSummaryAdmin(clusterSummary)
 		Expect(saNamespace).To(Equal(adminNamespace))
 		Expect(saName).To(Equal(adminName))
+	})
+
+	Context("getManagedClusterServiceAccountNamespace", func() {
+		var adminNamespace, adminName string
+
+		BeforeEach(func() {
+			adminNamespace = randomString()
+			adminName = randomString()
+		})
+
+		// createRoleRequest creates a RoleRequest for the admin, with the given status in cluster
+		createRoleRequest := func(saNamespace, saName, managedClusterNamespace string,
+			clusterName string, status libsveltosv1beta1.SveltosFeatureStatus) *libsveltosv1beta1.RoleRequest {
+
+			roleRequest := &libsveltosv1beta1.RoleRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: randomString()},
+				Spec: libsveltosv1beta1.RoleRequestSpec{
+					ServiceAccountNamespace:               saNamespace,
+					ServiceAccountName:                    saName,
+					ManagedClusterServiceAccountNamespace: managedClusterNamespace,
+				},
+			}
+			Expect(testEnv.Create(context.TODO(), roleRequest)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(client.IgnoreNotFound(testEnv.Delete(context.TODO(), roleRequest))).To(Succeed())
+			})
+
+			roleRequest.Status.ClusterInfo = []libsveltosv1beta1.ClusterInfo{
+				{
+					Cluster: corev1.ObjectReference{
+						Namespace:  clusterSummary.Spec.ClusterNamespace,
+						Name:       clusterName,
+						Kind:       clusterv1.ClusterKind,
+						APIVersion: clusterv1.GroupVersion.String(),
+					},
+					Status: status,
+					// hash is a required field
+					Hash: []byte(randomString()),
+				},
+			}
+			Expect(testEnv.Status().Update(context.TODO(), roleRequest)).To(Succeed())
+
+			Eventually(func() bool {
+				current := &libsveltosv1beta1.RoleRequest{}
+				err := testEnv.Get(context.TODO(), types.NamespacedName{Name: roleRequest.Name}, current)
+				return err == nil && len(current.Status.ClusterInfo) == 1
+			}, timeout, pollingInterval).Should(BeTrue())
+
+			return roleRequest
+		}
+
+		It("returns an empty namespace when no RoleRequest is deployed for the admin in the cluster", func() {
+			namespace, err := controllers.GetManagedClusterServiceAccountNamespace(context.TODO(), clusterSummary,
+				adminNamespace, adminName)
+			Expect(err).To(BeNil())
+			Expect(namespace).To(BeEmpty())
+		})
+
+		It("returns the namespace asked by the RoleRequest deployed for the admin in the cluster", func() {
+			managedClusterNamespace := randomString()
+			createRoleRequest(adminNamespace, adminName, managedClusterNamespace, clusterSummary.Spec.ClusterName,
+				libsveltosv1beta1.SveltosStatusProvisioned)
+
+			Eventually(func() string {
+				namespace, err := controllers.GetManagedClusterServiceAccountNamespace(context.TODO(), clusterSummary,
+					adminNamespace, adminName)
+				Expect(err).To(BeNil())
+				return namespace
+			}, timeout, pollingInterval).Should(Equal(managedClusterNamespace))
+		})
+
+		It("returns an empty namespace when the RoleRequest does not ask for one", func() {
+			createRoleRequest(adminNamespace, adminName, "", clusterSummary.Spec.ClusterName,
+				libsveltosv1beta1.SveltosStatusProvisioned)
+
+			namespace, err := controllers.GetManagedClusterServiceAccountNamespace(context.TODO(), clusterSummary,
+				adminNamespace, adminName)
+			Expect(err).To(BeNil())
+			Expect(namespace).To(BeEmpty())
+		})
+
+		It("ignores RoleRequests failing in the cluster, for another cluster or for another admin", func() {
+			// Not deployed in the cluster: e.g. its namespace conflicts with the one already in use
+			createRoleRequest(adminNamespace, adminName, randomString(), clusterSummary.Spec.ClusterName,
+				libsveltosv1beta1.SveltosStatusFailed)
+			// Deployed in another cluster
+			createRoleRequest(adminNamespace, adminName, randomString(), randomString(),
+				libsveltosv1beta1.SveltosStatusProvisioned)
+			// Deployed in the cluster for another admin
+			createRoleRequest(adminNamespace, randomString(), randomString(), clusterSummary.Spec.ClusterName,
+				libsveltosv1beta1.SveltosStatusProvisioned)
+
+			// RoleRequests are read from a cache: wait until all of them are seen before verifying none matters
+			Consistently(func() string {
+				namespace, err := controllers.GetManagedClusterServiceAccountNamespace(context.TODO(), clusterSummary,
+					adminNamespace, adminName)
+				Expect(err).To(BeNil())
+				return namespace
+			}, 5*time.Second, time.Second).Should(BeEmpty())
+		})
 	})
 
 	It("validateClusterSummaryAdmin accepts no tenant labels or both labels set", func() {

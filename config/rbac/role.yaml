@@ -217,6 +217,7 @@ rules:
   - configurationgroups/status
   - debuggingconfigurations
   - eventtriggers
+  - rolerequests
   - sveltosclusters
   - sveltosclusters/status
   verbs:

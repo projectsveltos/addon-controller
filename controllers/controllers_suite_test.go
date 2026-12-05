@@ -142,6 +142,12 @@ var _ = BeforeSuite(func() {
 	Expect(testEnv.Create(context.TODO(), clusterSetCRD)).To(Succeed())
 	Expect(waitForObject(context.TODO(), testEnv, clusterSetCRD)).To(Succeed())
 
+	var roleRequestCRD *unstructured.Unstructured
+	roleRequestCRD, err = k8s_utils.GetUnstructured(libsveltoscrd.GetRoleRequestCRDYAML())
+	Expect(err).To(BeNil())
+	Expect(testEnv.Create(context.TODO(), roleRequestCRD)).To(Succeed())
+	Expect(waitForObject(context.TODO(), testEnv, roleRequestCRD)).To(Succeed())
+
 	projectsveltosNs := &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: sveltosNamespace,

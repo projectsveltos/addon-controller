@@ -614,3 +614,7 @@ var NewKeyedLock = newKeyedLock
 func (k *keyedLock) Lock(ctx context.Context, key string) (unlock func(), err error) {
 	return k.lock(ctx, key)
 }
+
+var (
+	GetManagedClusterServiceAccountNamespace = getManagedClusterServiceAccountNamespace
+)

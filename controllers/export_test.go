@@ -77,10 +77,11 @@ var (
 )
 
 var (
-	RequeueProfileForCluster     = (*ProfileReconciler).requeueProfileForCluster
-	LimitReferencesToNamespace   = (*ProfileReconciler).limitReferencesToNamespace
-	GetClustersFromSets          = (*ProfileReconciler).getClustersFromSets
-	IsProfileClusterSummaryValid = isProfileClusterSummaryValid
+	RequeueProfileForCluster          = (*ProfileReconciler).requeueProfileForCluster
+	LimitReferencesToNamespace        = (*ProfileReconciler).limitReferencesToNamespace
+	GetClustersFromSets               = (*ProfileReconciler).getClustersFromSets
+	IsProfileClusterSummaryValid      = isProfileClusterSummaryValid
+	LimitFluxRepositoryURLToNamespace = limitFluxRepositoryURLToNamespace
 )
 
 var (

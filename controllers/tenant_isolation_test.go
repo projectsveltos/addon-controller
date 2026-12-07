@@ -29,6 +29,9 @@ import (
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 )
 
+// foreignFluxRepositoryURL references a Flux source in a namespace a tenant does not own.
+const foreignFluxRepositoryURL = "gitrepository://flux-system/charts/path"
+
 // newTypedPolicy builds an unstructured resource stamped with the given group/kind, as
 // deployUnstructured sees a referenced policy right before deploying it.
 func newTypedPolicy(group, kind, namespace, name string) *unstructured.Unstructured {
@@ -152,6 +155,24 @@ var _ = Describe("isProfileClusterSummaryValid", func() {
 		}
 
 		Expect(controllers.IsProfileClusterSummaryValid(clusterSummary)).To(BeFalse())
+	})
+
+	It("rejects a ClusterSummary whose helm chart repositoryURL references a Flux source in a foreign namespace", func() {
+		clusterSummary := newClusterSummary()
+		clusterSummary.Spec.ClusterProfileSpec.HelmCharts = []configv1beta1.HelmChart{
+			{RepositoryURL: foreignFluxRepositoryURL, ChartName: randomString()},
+		}
+
+		Expect(controllers.IsProfileClusterSummaryValid(clusterSummary)).To(BeFalse())
+	})
+
+	It("accepts a ClusterSummary whose helm chart repositoryURL references a Flux source in its own namespace", func() {
+		clusterSummary := newClusterSummary()
+		clusterSummary.Spec.ClusterProfileSpec.HelmCharts = []configv1beta1.HelmChart{
+			{RepositoryURL: "gitrepository://" + namespace + "/charts/path", ChartName: randomString()},
+		}
+
+		Expect(controllers.IsProfileClusterSummaryValid(clusterSummary)).To(BeTrue())
 	})
 
 	It("rejects a ClusterSummary whose policyRefs point at a foreign namespace", func() {

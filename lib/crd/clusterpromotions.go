@@ -605,6 +605,9 @@ spec:
                             Assuming there is a Flux GitRepository named 'flux-system' in the 'flux-system' namespace
                             syncing 'https://github.com/projectsveltos/helm-charts.git/', and the Helm charts are
                             located in the 'charts/projectsveltos' directory of that repository.
+
+                            When the HelmChart is part of a Profile, <flux source namespace> is always set to the
+                            Profile namespace, whatever value is specified.
                           minLength: 1
                           type: string
                         signatureVerification:

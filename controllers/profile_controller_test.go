@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
+	"strings"
 	"sync"
 
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
@@ -361,6 +362,45 @@ var _ = Describe("Profile Controller", func() {
 		for i := range profile.Spec.TemplateResourceRefs {
 			Expect(profile.Spec.TemplateResourceRefs[i].Resource.Namespace).To(Equal(profile.Namespace))
 		}
+	})
+
+	DescribeTable("limitFluxRepositoryURLToNamespace",
+		func(repositoryURL, expected string) {
+			hc := &configv1beta1.HelmChart{RepositoryURL: repositoryURL}
+			Expect(controllers.LimitFluxRepositoryURLToNamespace(hc, profile.Namespace)).To(
+				Equal(strings.ReplaceAll(expected, "<ns>", profile.Namespace)))
+		},
+		Entry("GitRepository in a foreign namespace",
+			"gitrepository://flux-system/charts/path/to/chart", "gitrepository://<ns>/charts/path/to/chart"),
+		Entry("OCIRepository in a foreign namespace",
+			"ocirepository://flux-system/charts/path", "ocirepository://<ns>/charts/path"),
+		Entry("Bucket in a foreign namespace",
+			"bucket://flux-system/charts/path", "bucket://<ns>/charts/path"),
+		Entry("scheme case is preserved",
+			"GitRepository://flux-system/charts/path", "GitRepository://<ns>/charts/path"),
+		Entry("templated namespace is replaced",
+			"gitrepository://{{ .Cluster.metadata.namespace }}/charts/path", "gitrepository://<ns>/charts/path"),
+		Entry("source already in the Profile namespace is unchanged",
+			"gitrepository://<ns>/charts/path", "gitrepository://<ns>/charts/path"),
+		Entry("malformed Flux URL is unchanged",
+			"gitrepository://flux-system", "gitrepository://flux-system"),
+		Entry("HTTP repository is unchanged",
+			"https://charts.example.com/stable", "https://charts.example.com/stable"),
+		Entry("OCI registry is unchanged",
+			"oci://registry.example.com/flux-system/charts", "oci://registry.example.com/flux-system/charts"),
+	)
+
+	It("limitReferencesToNamespace pins the namespace of a Flux source in helm chart repositoryURL", func() {
+		profile.Spec.HelmCharts = []configv1beta1.HelmChart{
+			{RepositoryURL: foreignFluxRepositoryURL, ChartName: randomString()},
+			{RepositoryURL: "https://charts.example.com/stable", ChartName: randomString()},
+		}
+
+		controllers.LimitReferencesToNamespace(&controllers.ProfileReconciler{}, profile)
+
+		Expect(profile.Spec.HelmCharts[0].RepositoryURL).To(Equal(
+			fmt.Sprintf("gitrepository://%s/charts/path", profile.Namespace)))
+		Expect(profile.Spec.HelmCharts[1].RepositoryURL).To(Equal("https://charts.example.com/stable"))
 	})
 
 	It("limitReferencesToNamespace resets every Namespace field reachable from Profile.Spec", func() {

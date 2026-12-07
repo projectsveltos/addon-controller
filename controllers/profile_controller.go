@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 
 	corev1 "k8s.io/api/core/v1"
@@ -342,6 +343,7 @@ func limitSpecReferencesToNamespace(spec *configv1beta1.Spec, namespace string) 
 
 	for i := range spec.HelmCharts {
 		hc := &spec.HelmCharts[i]
+		hc.RepositoryURL = limitFluxRepositoryURLToNamespace(hc, namespace)
 		if hc.RegistryCredentialsConfig != nil {
 			if hc.RegistryCredentialsConfig.CredentialsSecretRef != nil {
 				hc.RegistryCredentialsConfig.CredentialsSecretRef.Namespace = namespace
@@ -397,6 +399,31 @@ func limitKustomizationRefsToNamespace(namespace string, kustomizationRef *confi
 	if kustomizationRef.RemoteURL != nil && kustomizationRef.RemoteURL.SecretRef != nil {
 		kustomizationRef.RemoteURL.SecretRef.Namespace = namespace
 	}
+}
+
+// limitFluxRepositoryURLToNamespace returns the HelmChart RepositoryURL with the Flux source namespace
+// set to namespace. A RepositoryURL referencing a Flux source has format
+// <sourceKind>://<sourceNamespace>/<sourceName>/<sourcePath>: the source is a management cluster
+// resource, so a Profile can only reference one in its own namespace.
+// Any other RepositoryURL (HTTP or OCI registry) is returned unchanged.
+func limitFluxRepositoryURLToNamespace(hc *configv1beta1.HelmChart, namespace string) string {
+	if !isReferencingFluxSource(hc) {
+		return hc.RepositoryURL
+	}
+
+	const urlParts = 2
+	scheme, remaining, found := strings.Cut(hc.RepositoryURL, "://")
+	if !found {
+		return hc.RepositoryURL
+	}
+
+	parts := strings.SplitN(remaining, "/", urlParts)
+	if len(parts) != urlParts {
+		// Not a valid Flux source reference. It is rejected when the source is resolved.
+		return hc.RepositoryURL
+	}
+
+	return fmt.Sprintf("%s://%s/%s", scheme, namespace, parts[1])
 }
 
 // isProfileClusterSummaryValid reports whether a ClusterSummary owned by a Profile is exactly

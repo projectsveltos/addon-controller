@@ -180,7 +180,7 @@ func fetchOCIChartVersions(ctx context.Context, repoURL, bareChartName, username
 
 	opts := []registry.ClientOption{registry.ClientOptWriter(io.Discard)}
 	if username != "" && password != "" {
-		opts = append(opts, registry.ClientOptBasicAuth(username, password))
+		opts = append(opts, registry.ClientOptBasicAuthAllHosts(username, password))
 	}
 
 	registryClient, err := registry.NewClient(opts...)

@@ -32,6 +32,7 @@ import (
 
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
 	"github.com/projectsveltos/addon-controller/controllers"
+	"github.com/projectsveltos/addon-controller/lib/clusterops"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	libsveltosset "github.com/projectsveltos/libsveltos/lib/set"
 )
@@ -129,5 +130,68 @@ var _ = Describe("ClusterSummaryTransformations map functions", func() {
 		Expect(requests).To(HaveLen(2))
 		Expect(requests).To(ContainElement(reconcile.Request{NamespacedName: types.NamespacedName{Name: clusterSummary0.Name}}))
 		Expect(requests).To(ContainElement(reconcile.Request{NamespacedName: types.NamespacedName{Name: clusterSummary1.Name}}))
+	})
+
+	It("RequeueClusterSummaryForProfile returns the ClusterSummaries created by a ClusterProfile", func() {
+		clusterProfile := &configv1beta1.ClusterProfile{ObjectMeta: metav1.ObjectMeta{Name: randomString()}}
+
+		owned := &configv1beta1.ClusterSummary{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      randomString(),
+				Namespace: namespace,
+				Labels:    map[string]string{clusterops.ClusterProfileLabelName: clusterProfile.Name},
+			},
+		}
+		// Same name, but created by a Profile: must not be returned
+		createdByProfile := &configv1beta1.ClusterSummary{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      randomString(),
+				Namespace: namespace,
+				Labels:    map[string]string{clusterops.ProfileLabelName: clusterProfile.Name},
+			},
+		}
+		other := &configv1beta1.ClusterSummary{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      randomString(),
+				Namespace: namespace,
+				Labels:    map[string]string{clusterops.ClusterProfileLabelName: randomString()},
+			},
+		}
+
+		initObjects := []client.Object{owned, createdByProfile, other}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(initObjects...).Build()
+		reconciler := &controllers.ClusterSummaryReconciler{Client: c, Scheme: scheme}
+
+		requests := controllers.RequeueClusterSummaryForProfile(reconciler, context.TODO(), clusterProfile)
+		Expect(requests).To(HaveLen(1))
+		Expect(requests[0].NamespacedName).To(Equal(types.NamespacedName{Namespace: owned.Namespace, Name: owned.Name}))
+	})
+
+	It("RequeueClusterSummaryForProfile returns the ClusterSummaries created by a Profile in its namespace", func() {
+		profile := &configv1beta1.Profile{ObjectMeta: metav1.ObjectMeta{Name: randomString(), Namespace: namespace}}
+
+		owned := &configv1beta1.ClusterSummary{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      randomString(),
+				Namespace: namespace,
+				Labels:    map[string]string{clusterops.ProfileLabelName: profile.Name},
+			},
+		}
+		// Same Profile name, different namespace: must not be returned
+		otherNamespace := &configv1beta1.ClusterSummary{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      randomString(),
+				Namespace: randomString(),
+				Labels:    map[string]string{clusterops.ProfileLabelName: profile.Name},
+			},
+		}
+
+		initObjects := []client.Object{owned, otherNamespace}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(initObjects...).Build()
+		reconciler := &controllers.ClusterSummaryReconciler{Client: c, Scheme: scheme}
+
+		requests := controllers.RequeueClusterSummaryForProfile(reconciler, context.TODO(), profile)
+		Expect(requests).To(HaveLen(1))
+		Expect(requests[0].NamespacedName).To(Equal(types.NamespacedName{Namespace: owned.Namespace, Name: owned.Name}))
 	})
 })

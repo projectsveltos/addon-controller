@@ -38,6 +38,7 @@ func SetEventRecorder(r *ClusterSummaryReconciler, recorder events.EventRecorder
 }
 
 const (
+	ProfilePausedMessage       = profilePausedMessage
 	PausedClustersRequeueAfter = pausedClustersRequeueAfter
 	DeleteRequeueAfter         = deleteRequeueAfter
 	NormalRequeueAfter         = normalRequeueAfter
@@ -123,6 +124,7 @@ var (
 	ClusterPromotionUpdateMaps          = (*ClusterPromotionReconciler).updateMaps
 	ClusterPromotionCleanMaps           = (*ClusterPromotionReconciler).cleanMaps
 	RequeueClusterSummaryForCluster     = (*ClusterSummaryReconciler).requeueClusterSummaryForCluster
+	RequeueClusterSummaryForProfile     = (*ClusterSummaryReconciler).requeueClusterSummaryForProfile
 	HandleDeployerError                 = (*ClusterSummaryReconciler).handleDeployerError
 	GetFeatureSummaryForFeatureID       = getFeatureSummaryForFeatureID
 

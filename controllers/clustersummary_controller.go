@@ -106,6 +106,7 @@ const (
 
 const (
 	clusterPausedMessage = "Cluster is paused"
+	profilePausedMessage = "Owning Profile/ClusterProfile is paused"
 
 	rateLimiterBaseDelay = 1 * time.Second
 	rateLimiterMaxDelay  = 5 * time.Minute
@@ -617,11 +618,15 @@ func (r *ClusterSummaryReconciler) reconcileNormal(ctx context.Context,
 	}
 	if paused {
 		logger.V(logs.LogInfo).Info("cluster is paused. Do nothing.")
-		clusterSummaryScope.ClusterSummary.Status.ReconciliationSuspended = true
-		suspensionReason := clusterPausedMessage
-		clusterSummaryScope.ClusterSummary.Status.SuspensionReason = &suspensionReason
-		// Nothing is deployed, but record which features have changes waiting for the cluster to be unpaused
-		r.updatePendingFeatures(ctx, clusterSummaryScope, logger)
+		r.suspendReconciliation(ctx, clusterSummaryScope, clusterPausedMessage, logger)
+		return reconcile.Result{}, nil
+	}
+
+	// The owner pause is checked only here and not in reconcileDelete: pausing a Profile/ClusterProfile
+	// never prevents deletion, otherwise a deleted paused Profile would be stuck waiting for its ClusterSummaries.
+	if isOwnerPaused(clusterSummaryScope) {
+		logger.V(logs.LogInfo).Info("owning Profile/ClusterProfile is paused. Do nothing.")
+		r.suspendReconciliation(ctx, clusterSummaryScope, profilePausedMessage, logger)
 		return reconcile.Result{}, nil
 	}
 
@@ -634,6 +639,26 @@ func (r *ClusterSummaryReconciler) reconcileNormal(ctx context.Context,
 	}
 
 	return r.proceedDeployingClusterSummary(ctx, clusterSummaryScope, logger)
+}
+
+// suspendReconciliation records in the status that nothing is deployed and why. It also records which
+// features have changes waiting for the reconciliation to be resumed.
+func (r *ClusterSummaryReconciler) suspendReconciliation(ctx context.Context,
+	clusterSummaryScope *scope.ClusterSummaryScope, reason string, logger logr.Logger) {
+
+	clusterSummaryScope.ClusterSummary.Status.ReconciliationSuspended = true
+	clusterSummaryScope.ClusterSummary.Status.SuspensionReason = &reason
+	r.updatePendingFeatures(ctx, clusterSummaryScope, logger)
+}
+
+// isOwnerPaused returns true if the Profile/ClusterProfile that owns the ClusterSummary has the paused annotation.
+// The Profile/ClusterProfile reconciler does not propagate any change while paused, so the ClusterSummary
+// has to stop acting on its own as well (drift correction, changes in referenced resources).
+func isOwnerPaused(clusterSummaryScope *scope.ClusterSummaryScope) bool {
+	if clusterSummaryScope.Profile == nil {
+		return false
+	}
+	return hasProfilePausedAnnotation(clusterSummaryScope.Profile)
 }
 
 func (r *ClusterSummaryReconciler) prepareForDeployment(ctx context.Context,
@@ -852,6 +877,18 @@ func (r *ClusterSummaryReconciler) SetupWithManager(ctx context.Context, mgr ctr
 			handler.EnqueueRequestsFromMapFunc(r.requeueClusterSummaryForSveltosCluster),
 			builder.WithPredicates(
 				predicates.SveltosClusterPredicates(mgr.GetLogger().WithValues("predicate", "sveltosclusterpredicate")),
+			),
+		).
+		Watches(&configv1beta1.ClusterProfile{},
+			handler.EnqueueRequestsFromMapFunc(r.requeueClusterSummaryForProfile),
+			builder.WithPredicates(
+				ProfileUnpausedPredicate(mgr.GetLogger().WithValues("predicate", "profileunpausedpredicate")),
+			),
+		).
+		Watches(&configv1beta1.Profile{},
+			handler.EnqueueRequestsFromMapFunc(r.requeueClusterSummaryForProfile),
+			builder.WithPredicates(
+				ProfileUnpausedPredicate(mgr.GetLogger().WithValues("predicate", "profileunpausedpredicate")),
 			),
 		).
 		Watches(&corev1.ConfigMap{},

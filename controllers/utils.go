@@ -644,13 +644,13 @@ func convertPointerSliceToValueSlice(pointerSlice []*unstructured.Unstructured) 
 	return valueSlice
 }
 
-// hasAnnotation returns true if the object has the specified annotation.
-func hasAnnotation(o metav1.Object, annotation string) bool {
+// hasProfilePausedAnnotation returns true if the Profile/ClusterProfile has the paused annotation set.
+func hasProfilePausedAnnotation(o metav1.Object) bool {
 	annotations := o.GetAnnotations()
 	if annotations == nil {
 		return false
 	}
-	_, ok := annotations[annotation]
+	_, ok := annotations[configv1beta1.ProfilePausedAnnotation]
 	return ok
 }
 

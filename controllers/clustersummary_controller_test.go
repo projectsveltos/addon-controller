@@ -1552,6 +1552,60 @@ var _ = Describe("ClustersummaryController", func() {
 		Expect(result.RequeueAfter).To(Equal(controllers.NormalRequeueAfter))
 	})
 
+	It("reconcileNormal does nothing when the owning ClusterProfile is paused", func() {
+		clusterProfile.Annotations = map[string]string{configv1beta1.ProfilePausedAnnotation: testTrueValue}
+
+		initObjects := []client.Object{
+			clusterProfile,
+			clusterSummary,
+			cluster,
+		}
+
+		c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(initObjects...).WithObjects(initObjects...).Build()
+
+		dep := fakedeployer.GetClient(context.TODO(), textlogger.NewLogger(textlogger.NewConfig()), c)
+		clusterSummaryReconciler := getClusterSummaryReconciler(c, dep)
+
+		clusterSummaryScope := getClusterSummaryScope(c, textlogger.NewLogger(textlogger.NewConfig()),
+			clusterProfile, clusterSummary)
+		result, err := controllers.ReconcileNormal(clusterSummaryReconciler, context.TODO(), clusterSummaryScope,
+			textlogger.NewLogger(textlogger.NewConfig()))
+		Expect(err).To(BeNil())
+		Expect(result.RequeueAfter).To(BeZero())
+
+		Expect(clusterSummary.Status.ReconciliationSuspended).To(BeTrue())
+		Expect(clusterSummary.Status.SuspensionReason).ToNot(BeNil())
+		Expect(*clusterSummary.Status.SuspensionReason).To(Equal(controllers.ProfilePausedMessage))
+	})
+
+	It("reconcileDelete undeploys even when the owning ClusterProfile is paused", func() {
+		clusterProfile.Annotations = map[string]string{configv1beta1.ProfilePausedAnnotation: testTrueValue}
+		controllerutil.AddFinalizer(clusterSummary, configv1beta1.ClusterSummaryFinalizer)
+
+		// No cluster.
+		initObjects := []client.Object{
+			clusterProfile,
+			clusterSummary,
+		}
+
+		c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(initObjects...).WithObjects(initObjects...).Build()
+
+		dep := fakedeployer.GetClient(context.TODO(), textlogger.NewLogger(textlogger.NewConfig()), c)
+		clusterSummaryReconciler := getClusterSummaryReconciler(c, dep)
+
+		clusterSummaryScope := getClusterSummaryScope(c, textlogger.NewLogger(textlogger.NewConfig()),
+			clusterProfile, clusterSummary)
+
+		result, err := controllers.ReconcileDelete(clusterSummaryReconciler, context.TODO(), clusterSummaryScope,
+			textlogger.NewLogger(textlogger.NewConfig()))
+		Expect(err).To(BeNil())
+		Expect(result.RequeueAfter).To(BeZero())
+
+		// Cleanup was not skipped: ReconcileDelete went through to the finalizer removal
+		Expect(clusterSummary.Status.ReconciliationSuspended).To(BeFalse())
+		Expect(controllerutil.ContainsFinalizer(clusterSummary, configv1beta1.ClusterSummaryFinalizer)).To(BeFalse())
+	})
+
 	It("reconcileDelete removes the DeletedInstances entry once the finalizer is removed", func() {
 		// No cluster.
 		initObjects := []client.Object{

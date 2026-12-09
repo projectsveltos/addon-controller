@@ -499,3 +499,37 @@ var _ = Describe("Clustersummary Predicates: ClusterSummaryPredicate", func() {
 		Expect(result).To(BeFalse())
 	})
 })
+
+var _ = Describe("Clustersummary Predicates: ProfileUnpausedPredicate", func() {
+	var logger logr.Logger
+	var clusterProfile *configv1beta1.ClusterProfile
+
+	BeforeEach(func() {
+		logger = textlogger.NewLogger(textlogger.NewConfig())
+		clusterProfile = &configv1beta1.ClusterProfile{
+			ObjectMeta: metav1.ObjectMeta{Name: randomString()},
+		}
+	})
+
+	It("Update returns true only when the paused annotation is removed", func() {
+		predicate := controllers.ProfileUnpausedPredicate(logger)
+
+		paused := clusterProfile.DeepCopy()
+		paused.Annotations = map[string]string{configv1beta1.ProfilePausedAnnotation: testTrueValue}
+
+		Expect(predicate.Update(event.UpdateEvent{ObjectOld: paused, ObjectNew: clusterProfile})).To(BeTrue())
+
+		// Pausing, or any update that does not change the pause, is not of interest
+		Expect(predicate.Update(event.UpdateEvent{ObjectOld: clusterProfile, ObjectNew: paused})).To(BeFalse())
+		Expect(predicate.Update(event.UpdateEvent{ObjectOld: paused, ObjectNew: paused.DeepCopy()})).To(BeFalse())
+		Expect(predicate.Update(event.UpdateEvent{ObjectOld: clusterProfile, ObjectNew: clusterProfile.DeepCopy()})).To(BeFalse())
+	})
+
+	It("Create, Delete and Generic return false", func() {
+		predicate := controllers.ProfileUnpausedPredicate(logger)
+
+		Expect(predicate.Create(event.CreateEvent{Object: clusterProfile})).To(BeFalse())
+		Expect(predicate.Delete(event.DeleteEvent{Object: clusterProfile})).To(BeFalse())
+		Expect(predicate.Generic(event.GenericEvent{Object: clusterProfile})).To(BeFalse())
+	})
+})

@@ -140,6 +140,32 @@ func SecretPredicates(logger logr.Logger) predicate.Funcs {
 	}
 }
 
+// ProfileUnpausedPredicate predicates for Profile and ClusterProfile. ClusterSummaryReconciler watches these
+// only to resume the ClusterSummaries of a Profile/ClusterProfile that is not paused anymore: while paused,
+// ClusterSummaries do not reconcile. Any other change is propagated by the Profile/ClusterProfile reconciler,
+// which updates the ClusterSummaries.
+func ProfileUnpausedPredicate(logger logr.Logger) predicate.Funcs {
+	return predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectOld == nil || e.ObjectNew == nil {
+				return false
+			}
+			log := logger.WithValues("predicate", "updateEvent", "profile", e.ObjectNew.GetName())
+
+			wasPaused := hasProfilePausedAnnotation(e.ObjectOld)
+			isPaused := hasProfilePausedAnnotation(e.ObjectNew)
+			if wasPaused && !isPaused {
+				log.V(logs.LogVerbose).Info("Profile/ClusterProfile unpaused. Will reconcile associated ClusterSummaries.")
+				return true
+			}
+			return false
+		},
+		CreateFunc:  func(e event.CreateEvent) bool { return false },
+		DeleteFunc:  func(e event.DeleteEvent) bool { return false },
+		GenericFunc: func(e event.GenericEvent) bool { return false },
+	}
+}
+
 var (
 	CreateFuncTrue = func(e event.CreateEvent, logger logr.Logger) bool {
 		log := logger.WithValues("predicate", "createEvent",

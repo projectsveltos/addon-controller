@@ -39,6 +39,8 @@ const (
 
 	// ProfilePausedAnnotation is the annotation that, when set on a Profile or ClusterProfile,
 	// will pause reconciliation, preventing any changes from being propagated to clusters.
+	// The ClusterSummary instances it created are paused as well: they do not redeploy when a
+	// referenced resource changes and do not correct drift. Removing the annotation resumes them.
 	// Pausing does not prevent the deletion of the Profile or ClusterProfile: when it is
 	// deleted, whatever it deployed is removed as usual.
 	ProfilePausedAnnotation = "profile.projectsveltos.io/paused"

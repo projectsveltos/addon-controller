@@ -18,14 +18,22 @@ package fv_test
 
 import (
 	"context"
+	"fmt"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
 	"github.com/projectsveltos/addon-controller/lib/clusterops"
+	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 )
+
+// ownerPausedReason is the reason a ClusterSummary reports when the Profile/ClusterProfile owning it is paused
+const ownerPausedReason = "Owning Profile/ClusterProfile is paused"
 
 var _ = Describe("Paused Profile", func() {
 	const (
@@ -138,8 +146,156 @@ var _ = Describe("Paused Profile", func() {
 			}, timeout, pollingInterval).Should(BeTrue())
 
 			// Pause must not block deletion. The annotation is still set: both helpers delete the
-			// instance and verify its ClusterSummaries and the instance itself are gone.
+			// instance and verify its ClusterSummaries and the instance itself are gone. The
+			// ClusterSummaries ignore the pause of their owner when they are deleted: otherwise they
+			// would keep their finalizer and the Profile/ClusterProfile would never be removed.
 			deleteProfile(profile)
 			deleteClusterProfile(clusterProfile)
 		})
+
+	It("Paused ClusterProfile pauses its ClusterSummaries: a changed referenced ConfigMap is deployed only "+
+		"once unpaused", Label("FV", "PULLMODE", "EXTENDED"), func() {
+
+		oldNamespace := randomString()
+		configMap := createConfigMapWithPolicy(defaultNamespace, namePrefix+randomString(),
+			fmt.Sprintf(devNamespace, oldNamespace))
+		Expect(k8sClient.Create(context.TODO(), configMap)).To(Succeed())
+
+		Byf("Create a ClusterProfile referencing ConfigMap %s/%s matching Cluster %s/%s",
+			configMap.Namespace, configMap.Name, kindWorkloadCluster.GetNamespace(), kindWorkloadCluster.GetName())
+		clusterProfile := getClusterProfile(namePrefix, map[string]string{key: value})
+		clusterProfile.Spec.SyncMode = configv1beta1.SyncModeContinuous
+		clusterProfile.Spec.PolicyRefs = getConfigMapPolicyRefs(configMap)
+		Expect(k8sClient.Create(context.TODO(), clusterProfile)).To(Succeed())
+
+		verifyClusterProfileMatches(clusterProfile)
+		clusterSummary := verifyClusterSummary(clusterops.ClusterProfileLabelName, clusterProfile.Name,
+			&clusterProfile.Spec, kindWorkloadCluster.GetNamespace(), kindWorkloadCluster.GetName(), getClusterType())
+
+		setPaused := func(paused bool) {
+			updateClusterProfile(clusterProfile.Name, func(cp *configv1beta1.ClusterProfile) {
+				cp.Annotations = getPausedAnnotations(paused)
+			})
+		}
+
+		verifyPausedOwnerFreezesClusterSummary(clusterSummary, configMap, oldNamespace, setPaused)
+
+		deleteClusterProfile(clusterProfile)
+	})
+
+	It("Paused Profile pauses its ClusterSummaries: a changed referenced ConfigMap is deployed only "+
+		"once unpaused", Label("FV", "PULLMODE", "EXTENDED"), func() {
+
+		oldNamespace := randomString()
+		configMap := createConfigMapWithPolicy(defaultNamespace, namePrefix+randomString(),
+			fmt.Sprintf(devNamespace, oldNamespace))
+		Expect(k8sClient.Create(context.TODO(), configMap)).To(Succeed())
+
+		Byf("Create a Profile referencing ConfigMap %s/%s matching Cluster %s/%s",
+			configMap.Namespace, configMap.Name, kindWorkloadCluster.GetNamespace(), kindWorkloadCluster.GetName())
+		profile := getProfile(defaultNamespace, namePrefix, map[string]string{key: value})
+		profile.Spec.SyncMode = configv1beta1.SyncModeContinuous
+		profile.Spec.PolicyRefs = getConfigMapPolicyRefs(configMap)
+		Expect(k8sClient.Create(context.TODO(), profile)).To(Succeed())
+
+		verifyProfileMatches(profile)
+		clusterSummary := verifyClusterSummary(clusterops.ProfileLabelName, profile.Name,
+			&profile.Spec, kindWorkloadCluster.GetNamespace(), kindWorkloadCluster.GetName(), getClusterType())
+
+		setPaused := func(paused bool) {
+			err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				currentProfile := &configv1beta1.Profile{}
+				if err := k8sClient.Get(context.TODO(),
+					types.NamespacedName{Namespace: profile.Namespace, Name: profile.Name}, currentProfile); err != nil {
+
+					return err
+				}
+				currentProfile.Annotations = getPausedAnnotations(paused)
+				return k8sClient.Update(context.TODO(), currentProfile)
+			})
+			Expect(err).To(BeNil())
+		}
+
+		verifyPausedOwnerFreezesClusterSummary(clusterSummary, configMap, oldNamespace, setPaused)
+
+		deleteProfile(profile)
+	})
 })
+
+// getPausedAnnotations returns the annotations of a Profile/ClusterProfile that is paused or not
+func getPausedAnnotations(paused bool) map[string]string {
+	if paused {
+		return map[string]string{configv1beta1.ProfilePausedAnnotation: annotationTrueValue}
+	}
+	return map[string]string{}
+}
+
+// verifyPausedOwnerFreezesClusterSummary verifies that while the Profile/ClusterProfile owning clusterSummary
+// is paused, the ClusterSummary does not act on a change of a referenced ConfigMap, and that it does once
+// the owner is unpaused. setPaused pauses (or unpauses) the owner. configMap deploys a Namespace named
+// deployedNamespace, and the ClusterSummary is expected to have deployed it already.
+func verifyPausedOwnerFreezesClusterSummary(clusterSummary *configv1beta1.ClusterSummary,
+	configMap *corev1.ConfigMap, deployedNamespace string, setPaused func(paused bool)) {
+
+	Byf("Verifying ClusterSummary %s/%s deployed the Namespace %s", clusterSummary.Namespace, clusterSummary.Name,
+		deployedNamespace)
+	verifyFeatureStatusIsProvisioned(clusterSummary.Namespace, clusterSummary.Name, libsveltosv1beta1.FeatureResources)
+	workloadClient, err := getKindWorkloadClusterKubeconfig()
+	Expect(err).To(BeNil())
+	Eventually(func() error {
+		return workloadClient.Get(context.TODO(), types.NamespacedName{Name: deployedNamespace}, &corev1.Namespace{})
+	}, timeout, pollingInterval).Should(BeNil())
+
+	Byf("Pausing the owner of ClusterSummary %s/%s", clusterSummary.Namespace, clusterSummary.Name)
+	setPaused(true)
+
+	newNamespace := randomString()
+	Byf("Changing ConfigMap %s/%s to deploy Namespace %s", configMap.Namespace, configMap.Name, newNamespace)
+	currentConfigMap := &corev1.ConfigMap{}
+	Expect(k8sClient.Get(context.TODO(),
+		types.NamespacedName{Namespace: configMap.Namespace, Name: configMap.Name}, currentConfigMap)).To(Succeed())
+	currentConfigMap = updateConfigMapWithPolicy(currentConfigMap, fmt.Sprintf(devNamespace, newNamespace))
+	Expect(k8sClient.Update(context.TODO(), currentConfigMap)).To(Succeed())
+
+	// The ConfigMap change reconciles the ClusterSummary, which must stop because its owner is paused
+	Byf("Verifying ClusterSummary %s/%s reports its reconciliation is suspended", clusterSummary.Namespace,
+		clusterSummary.Name)
+	Eventually(func() bool {
+		currentClusterSummary := &configv1beta1.ClusterSummary{}
+		err := k8sClient.Get(context.TODO(),
+			types.NamespacedName{Namespace: clusterSummary.Namespace, Name: clusterSummary.Name}, currentClusterSummary)
+		return err == nil && currentClusterSummary.Status.ReconciliationSuspended &&
+			currentClusterSummary.Status.SuspensionReason != nil &&
+			*currentClusterSummary.Status.SuspensionReason == ownerPausedReason
+	}, timeout, pollingInterval).Should(BeTrue())
+
+	Byf("Verifying the change is not deployed while the owner is paused")
+	Consistently(func() bool {
+		err := workloadClient.Get(context.TODO(), types.NamespacedName{Name: newNamespace}, &corev1.Namespace{})
+		if !apierrors.IsNotFound(err) {
+			return false
+		}
+		return workloadClient.Get(context.TODO(),
+			types.NamespacedName{Name: deployedNamespace}, &corev1.Namespace{}) == nil
+	}, timeout/4, pollingInterval).Should(BeTrue())
+
+	Byf("Unpausing the owner of ClusterSummary %s/%s", clusterSummary.Namespace, clusterSummary.Name)
+	setPaused(false)
+
+	Byf("Verifying the change is deployed once the owner is unpaused")
+	Eventually(func() error {
+		return workloadClient.Get(context.TODO(), types.NamespacedName{Name: newNamespace}, &corev1.Namespace{})
+	}, timeout, pollingInterval).Should(BeNil())
+	Eventually(func() bool {
+		err := workloadClient.Get(context.TODO(), types.NamespacedName{Name: deployedNamespace}, &corev1.Namespace{})
+		return apierrors.IsNotFound(err)
+	}, timeout, pollingInterval).Should(BeTrue())
+
+	Byf("Verifying ClusterSummary %s/%s is not suspended anymore", clusterSummary.Namespace, clusterSummary.Name)
+	Eventually(func() bool {
+		currentClusterSummary := &configv1beta1.ClusterSummary{}
+		err := k8sClient.Get(context.TODO(),
+			types.NamespacedName{Namespace: clusterSummary.Namespace, Name: clusterSummary.Name}, currentClusterSummary)
+		return err == nil && !currentClusterSummary.Status.ReconciliationSuspended
+	}, timeout, pollingInterval).Should(BeTrue())
+}

@@ -1429,7 +1429,7 @@ func addFinalizer(ctx context.Context, profileScope *scope.ProfileScope, finaliz
 }
 
 func isProfilePaused(profileScope *scope.ProfileScope) bool {
-	return hasAnnotation(profileScope.Profile, configv1beta1.ProfilePausedAnnotation)
+	return hasProfilePausedAnnotation(profileScope.Profile)
 }
 
 func reconcileDeleteCommon(ctx context.Context, c client.Client, profileScope *scope.ProfileScope,

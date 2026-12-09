@@ -28,6 +28,8 @@ import (
 
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 
+	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
+	"github.com/projectsveltos/addon-controller/lib/clusterops"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	"github.com/projectsveltos/libsveltos/lib/clustercache"
 	"github.com/projectsveltos/libsveltos/lib/clusterproxy"
@@ -239,6 +241,50 @@ func (r *ClusterSummaryReconciler) requeueClusterSummaryForACluster(
 				Name:      consumers[i].Name,
 			},
 		}
+	}
+
+	return requests
+}
+
+// requeueClusterSummaryForProfile is a handler.ToRequestsFunc to be used to enqueue requests for reconciliation
+// for all ClusterSummary instances created by a Profile/ClusterProfile. It is used to resume the ClusterSummaries
+// when the Profile/ClusterProfile is unpaused (see ProfileUnpausedPredicate).
+func (r *ClusterSummaryReconciler) requeueClusterSummaryForProfile(
+	ctx context.Context, o client.Object,
+) []reconcile.Request {
+
+	logger := r.Logger.WithValues(
+		"objectMapper",
+		"requeueClusterSummaryForProfile",
+		"profile",
+		o.GetName(),
+	)
+
+	logger.V(logs.LogVerbose).Info("reacting to Profile/ClusterProfile unpaused")
+
+	listOptions := []client.ListOption{}
+	switch o.(type) {
+	case *configv1beta1.ClusterProfile:
+		listOptions = append(listOptions, client.MatchingLabels{clusterops.ClusterProfileLabelName: o.GetName()})
+	case *configv1beta1.Profile:
+		listOptions = append(listOptions,
+			client.MatchingLabels{clusterops.ProfileLabelName: o.GetName()},
+			client.InNamespace(o.GetNamespace()))
+	default:
+		return nil
+	}
+
+	clusterSummaryList := &configv1beta1.ClusterSummaryList{}
+	if err := r.List(ctx, clusterSummaryList, listOptions...); err != nil {
+		logger.V(logs.LogInfo).Info(fmt.Sprintf("failed to list ClusterSummaries: %v", err))
+		return nil
+	}
+
+	requests := make([]reconcile.Request, len(clusterSummaryList.Items))
+	for i := range clusterSummaryList.Items {
+		cs := &clusterSummaryList.Items[i]
+		logger.V(logs.LogDebug).Info(fmt.Sprintf("queuing ClusterSummary %s/%s", cs.Namespace, cs.Name))
+		requests[i] = reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cs)}
 	}
 
 	return requests

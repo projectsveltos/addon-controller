@@ -5452,7 +5452,7 @@ func getHelmChartAndRepoName(ctx context.Context, clusterSummary *configv1beta1.
 		}
 
 		if sourceRef == nil {
-			return "", "", "", fmt.Errorf("flux Source %v not found", sourceRef)
+			return "", "", "", fmt.Errorf("flux source not found in repository URL %q", requestedChart.RepositoryURL)
 		}
 
 		namespace, err := libsveltostemplate.GetReferenceResourceNamespace(ctx, getManagementClusterClient(),
@@ -5475,6 +5475,13 @@ func getHelmChartAndRepoName(ctx context.Context, clusterSummary *configv1beta1.
 		source, err := getSource(ctx, referenceClient, namespace, name, sourceRef.Kind)
 		if err != nil {
 			return "", "", "", err
+		}
+
+		if source == nil {
+			// ClusterSummary is reconciled again when the Flux source is created (see ReferenceMap),
+			// so there is no need to retry until then.
+			return "", "", "", handleReferenceError(newSourceNotFoundError(sourceRef.Kind, name),
+				sourceRef.Kind, namespace, name, false, logger)
 		}
 
 		s := source.(sourcev1.Source)

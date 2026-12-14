@@ -4141,3 +4141,57 @@ var _ = Describe("chartNameForResourceSummary", func() {
 		Expect(controllers.ChartNameForResourceSummary(chart)).To(Equal(releaseName))
 	})
 })
+
+var _ = Describe("getHelmChartAndRepoName", func() {
+	const chartName = "solace-pubsub-plus"
+
+	var clusterSummary *configv1beta1.ClusterSummary
+
+	BeforeEach(func() {
+		clusterSummary = &configv1beta1.ClusterSummary{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      randomString(),
+				Namespace: randomString(),
+			},
+			Spec: configv1beta1.ClusterSummarySpec{
+				ClusterNamespace: randomString(),
+				ClusterName:      randomString(),
+				ClusterType:      libsveltosv1beta1.ClusterTypeCapi,
+			},
+		}
+	})
+
+	It("returns a NonRetriableError when the referenced Flux source does not exist", func() {
+		scheme, err := setupScheme()
+		Expect(err).To(BeNil())
+
+		cluster := &clusterv1.Cluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      clusterSummary.Spec.ClusterName,
+				Namespace: clusterSummary.Spec.ClusterNamespace,
+			},
+		}
+
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build()
+		oldClient := controllers.SetManagementClusterClientForTest(c)
+		defer controllers.SetManagementClusterClientForTest(oldClient)
+
+		for _, kind := range []string{"GitRepository", "OCIRepository", "Bucket"} {
+			chart := &configv1beta1.HelmChart{
+				RepositoryURL: kind + "://seccd-solace/solace/" + chartName,
+				ChartName:     chartName,
+				ReleaseName:   chartName,
+			}
+
+			Expect(func() {
+				_, _, _, err = controllers.GetHelmChartAndRepoName(context.TODO(), clusterSummary, chart,
+					textlogger.NewLogger(textlogger.NewConfig()))
+			}).ToNot(Panic())
+
+			Expect(err).ToNot(BeNil())
+			var nonRetriableError *configv1beta1.NonRetriableError
+			Expect(errors.As(err, &nonRetriableError)).To(BeTrue(), err.Error())
+			Expect(err.Error()).To(ContainSubstring(fmt.Sprintf("%s seccd-solace/solace does not exist", kind)))
+		}
+	})
+})

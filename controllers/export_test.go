@@ -219,6 +219,7 @@ var (
 	GetCredentialsAndCAFiles                 = getCredentialsAndCAFiles
 	GetInstantiatedChartIdentity             = getInstantiatedChartIdentity
 	ChartNameForResourceSummary              = chartNameForResourceSummary
+	GetHelmChartAndRepoName                  = getHelmChartAndRepoName
 	GetHelmChartValuesFrom                   = getHelmChartValuesFrom
 	GetHelmChartInstantiatedValues           = getHelmChartInstantiatedValues
 	LocateChartWithTimeout                   = locateChartWithTimeout

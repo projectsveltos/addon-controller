@@ -1214,6 +1214,10 @@ func getReferencedObject(ctx context.Context, controlClusterClient client.Client
 			types.NamespacedName{Namespace: namespace, Name: name})
 	} else {
 		object, err = getSource(ctx, controlClusterClient, namespace, name, reference.Kind)
+		if err == nil && object == nil {
+			// getSource returns no object, and no error, when the source does not exist
+			err = newSourceNotFoundError(reference.Kind, name)
+		}
 		appendPathAnnotations(object, reference.Path)
 	}
 	if err != nil {

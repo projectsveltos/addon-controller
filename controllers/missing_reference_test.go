@@ -23,6 +23,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2/textlogger"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
@@ -99,6 +100,30 @@ var _ = Describe("Missing referenced resources", func() {
 			tmpDir, err = controllers.PrepareFileSystem(context.TODO(), c, kustomizationRef, clusterSummary, logger)
 			Expect(err).To(BeNil())
 			Expect(tmpDir).To(BeEmpty())
+		},
+		kinds)
+
+	DescribeTable("policyRefs",
+		func(kind string) {
+			reference := &controllers.ReferencedObject{
+				ObjectReference: corev1.ObjectReference{
+					Namespace: randomString(),
+					Name:      randomString(),
+					Kind:      kind,
+				},
+			}
+			logger := textlogger.NewLogger(textlogger.NewConfig())
+
+			object, err := controllers.GetReferencedObject(context.TODO(), c, clusterSummary, reference, logger)
+			Expect(err).ToNot(BeNil())
+			var nonRetriableError *configv1beta1.NonRetriableError
+			Expect(errors.As(err, &nonRetriableError)).To(BeTrue(), err.Error())
+			Expect(object).To(BeNil())
+
+			reference.Optional = true
+			object, err = controllers.GetReferencedObject(context.TODO(), c, clusterSummary, reference, logger)
+			Expect(err).To(BeNil())
+			Expect(object).To(BeNil())
 		},
 		kinds)
 })

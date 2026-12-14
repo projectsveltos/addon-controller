@@ -1545,7 +1545,7 @@ func (r *ClusterSummaryReconciler) getHelmChartsReferences(ctx context.Context,
 		hc := &clusterSummaryScope.ClusterSummary.Spec.ClusterProfileSpec.HelmCharts[i]
 
 		if isReferencingFluxSource(hc) {
-			sourceRef, _, err := getReferencedFluxSourceFromURL(hc)
+			sourceRef, err := getInstantiatedFluxSourceReference(ctx, clusterSummaryScope.ClusterSummary, hc)
 			if err != nil {
 				return nil, err
 			}
@@ -1559,6 +1559,41 @@ func (r *ClusterSummaryReconciler) getHelmChartsReferences(ctx context.Context,
 		currentReferences.Append(valuesFromReferences)
 	}
 	return currentReferences, nil
+}
+
+// getInstantiatedFluxSourceReference returns the Flux source referenced by the HelmChart repositoryURL.
+// Namespace and name are instantiated, as they can be templates. This way the reference matches
+// the key used when a Flux source event is mapped to the ClusterSummaries consuming it.
+func getInstantiatedFluxSourceReference(ctx context.Context, clusterSummary *configv1beta1.ClusterSummary,
+	hc *configv1beta1.HelmChart) (*corev1.ObjectReference, error) {
+
+	sourceRef, _, err := getReferencedFluxSourceFromURL(hc)
+	if err != nil {
+		return nil, err
+	}
+
+	if sourceRef == nil {
+		return nil, fmt.Errorf("flux source not found in repository URL %q", hc.RepositoryURL)
+	}
+
+	namespace, err := libsveltostemplate.GetReferenceResourceNamespace(ctx, getManagementClusterClient(),
+		clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName, sourceRef.Namespace,
+		clusterSummary.Spec.ClusterType)
+	if err != nil {
+		return nil, err
+	}
+
+	name, err := libsveltostemplate.GetReferenceResourceName(ctx, getManagementClusterClient(),
+		clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName, sourceRef.Name,
+		clusterSummary.Spec.ClusterType)
+	if err != nil {
+		return nil, err
+	}
+
+	sourceRef.Namespace = namespace
+	sourceRef.Name = name
+
+	return sourceRef, nil
 }
 
 // getHelmChartValueFrom gets referenced ConfigMap/Secret in a HelmChart.

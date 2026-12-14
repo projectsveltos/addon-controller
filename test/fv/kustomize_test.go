@@ -166,6 +166,59 @@ installCRDs: true`
 		}, timeout, pollingInterval).Should(BeTrue())
 
 		gitRepositoryName := gitRepositoryNamespace
+		targetNamespace := randomString()
+
+		// The GitRepository does not exist yet. A missing referenced resource is not an error
+		// that can be fixed by retrying: ClusterSummary is reconciled again when the source is created.
+		Byf("Create a ClusterProfile matching Cluster %s/%s referencing GitRepository %s/%s which does not exist yet",
+			kindWorkloadCluster.GetNamespace(), kindWorkloadCluster.GetName(),
+			gitRepositoryNamespace, gitRepositoryName)
+		managedClusterProfile := getClusterProfile(namePrefix, map[string]string{key: value})
+		managedClusterProfile.Spec.SyncMode = configv1beta1.SyncModeContinuousWithDriftDetection
+		managedClusterProfile.Spec.KustomizationRefs = []configv1beta1.KustomizationRef{
+			{
+				Kind:            sourcev1.GitRepositoryKind,
+				Namespace:       gitRepositoryNamespace,
+				Name:            gitRepositoryName,
+				Path:            "./helloWorld",
+				TargetNamespace: targetNamespace,
+			},
+		}
+		Expect(k8sClient.Create(context.TODO(), managedClusterProfile)).To(Succeed())
+
+		verifyClusterProfileMatches(managedClusterProfile)
+
+		Expect(k8sClient.Get(context.TODO(),
+			types.NamespacedName{Name: managedClusterProfile.Name}, currentClusterProfile)).To(Succeed())
+
+		clusterSummary = verifyClusterSummary(clusterops.ClusterProfileLabelName,
+			currentClusterProfile.Name, &currentClusterProfile.Spec,
+			kindWorkloadCluster.GetNamespace(), kindWorkloadCluster.GetName(), getClusterType())
+
+		Byf("Verifying ClusterSummary %s reports kustomize as failed with a non retriable error", clusterSummary.Name)
+		Eventually(func() bool {
+			currentClusterSummary := &configv1beta1.ClusterSummary{}
+			err := k8sClient.Get(context.TODO(),
+				types.NamespacedName{Namespace: clusterSummary.Namespace, Name: clusterSummary.Name},
+				currentClusterSummary)
+			if err != nil {
+				return false
+			}
+
+			for i := range currentClusterSummary.Status.FeatureSummaries {
+				fs := &currentClusterSummary.Status.FeatureSummaries[i]
+				if fs.FeatureID == libsveltosv1beta1.FeatureKustomize {
+					return fs.Status == libsveltosv1beta1.FeatureStatusFailedNonRetriable
+				}
+			}
+			return false
+		}, timeout, pollingInterval).Should(BeTrue())
+
+		Byf("Verifying addon-controller is still healthy")
+		deployment := &appsv1.Deployment{}
+		Expect(k8sClient.Get(context.TODO(),
+			types.NamespacedName{Namespace: sveltosNamespace, Name: addonDeplName}, deployment)).To(Succeed())
+		Expect(deployment.Status.AvailableReplicas).To(Equal(int32(1)))
 
 		Byf("Create GitRepository %s/%s", gitRepositoryNamespace, gitRepositoryName)
 		gitRepository := &sourcev1.GitRepository{
@@ -195,45 +248,6 @@ installCRDs: true`
 			return err == nil &&
 				gitRepository.Status.Artifact != nil
 		}, timeout, pollingInterval).Should(BeTrue())
-
-		Byf("Create a ClusterProfile matching Cluster %s/%s",
-			kindWorkloadCluster.GetNamespace(), kindWorkloadCluster.GetName())
-		managedClusterProfile := getClusterProfile(namePrefix, map[string]string{key: value})
-		managedClusterProfile.Spec.SyncMode = configv1beta1.SyncModeContinuousWithDriftDetection
-		Expect(k8sClient.Create(context.TODO(), managedClusterProfile)).To(Succeed())
-
-		verifyClusterProfileMatches(managedClusterProfile)
-
-		verifyClusterSummary(clusterops.ClusterProfileLabelName,
-			managedClusterProfile.Name, &managedClusterProfile.Spec, kindWorkloadCluster.GetNamespace(),
-			kindWorkloadCluster.GetName(), getClusterType())
-
-		targetNamespace := randomString()
-
-		Byf("Update ClusterProfile %s to reference GitRepository %s/%s",
-			managedClusterProfile.Name, gitRepositoryNamespace, gitRepositoryName)
-		err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			Expect(k8sClient.Get(context.TODO(),
-				types.NamespacedName{Name: managedClusterProfile.Name}, currentClusterProfile)).To(Succeed())
-			currentClusterProfile.Spec.KustomizationRefs = []configv1beta1.KustomizationRef{
-				{
-					Kind:            sourcev1.GitRepositoryKind,
-					Namespace:       gitRepositoryNamespace,
-					Name:            gitRepositoryName,
-					Path:            "./helloWorld",
-					TargetNamespace: targetNamespace,
-				},
-			}
-			return k8sClient.Update(context.TODO(), currentClusterProfile)
-		})
-		Expect(err).To(BeNil())
-
-		Expect(k8sClient.Get(context.TODO(),
-			types.NamespacedName{Name: managedClusterProfile.Name}, currentClusterProfile)).To(Succeed())
-
-		clusterSummary = verifyClusterSummary(clusterops.ClusterProfileLabelName,
-			currentClusterProfile.Name, &currentClusterProfile.Spec,
-			kindWorkloadCluster.GetNamespace(), kindWorkloadCluster.GetName(), getClusterType())
 
 		Byf("Getting client to access the workload cluster")
 		workloadClient, err := getKindWorkloadClusterKubeconfig()

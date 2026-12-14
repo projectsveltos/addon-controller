@@ -185,6 +185,7 @@ var (
 	KustomizationConfiguration        = kustomizationConfiguration
 	GetKustomizeReferenceResourceHash = getKustomizeReferenceResourceHash
 	GetHashFromRemoteKustomizeURL     = getHashFromRemoteKustomizeURL
+	PrepareFileSystem                 = prepareFileSystem
 	PrepareFileSystemWithRemoteURL    = prepareFileSystemWithRemoteURL
 	ExtractTarGz                      = extractTarGz
 	GetHelmChartHash                  = getHelmChartHash

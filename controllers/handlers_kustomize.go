@@ -926,7 +926,9 @@ func prepareFileSystem(ctx context.Context, c client.Client,
 	}
 
 	if source == nil {
-		return "", fmt.Errorf("source %s %s/%s not found", kustomizationRef.Kind, namespace, name)
+		// A nil error is returned when the reference is optional: nothing to deploy.
+		return "", handleReferenceError(newSourceNotFoundError(kustomizationRef.Kind, name),
+			kustomizationRef.Kind, namespace, name, kustomizationRef.Optional, logger)
 	}
 
 	s := source.(sourcev1.Source)
@@ -994,7 +996,8 @@ func prepareFileSystemWithConfigMap(ctx context.Context, c client.Client,
 
 	configMap, err := getConfigMap(ctx, c, types.NamespacedName{Namespace: namespace, Name: name})
 	if err != nil {
-		return "", err
+		// A nil error is returned when the reference is optional and not found: nothing to deploy.
+		return "", handleReferenceError(err, kustomizationRef.Kind, namespace, name, kustomizationRef.Optional, logger)
 	}
 
 	return prepareFileSystemWithData(configMap.BinaryData, kustomizationRef, logger)
@@ -1018,7 +1021,8 @@ func prepareFileSystemWithSecret(ctx context.Context, c client.Client,
 
 	secret, err := getSecret(ctx, c, types.NamespacedName{Namespace: namespace, Name: name})
 	if err != nil {
-		return "", err
+		// A nil error is returned when the reference is optional and not found: nothing to deploy.
+		return "", handleReferenceError(err, kustomizationRef.Kind, namespace, name, kustomizationRef.Optional, logger)
 	}
 
 	return prepareFileSystemWithData(secret.Data, kustomizationRef, logger)

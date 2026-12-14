@@ -185,6 +185,7 @@ var (
 	KustomizationConfiguration        = kustomizationConfiguration
 	GetKustomizeReferenceResourceHash = getKustomizeReferenceResourceHash
 	GetHashFromRemoteKustomizeURL     = getHashFromRemoteKustomizeURL
+	PrepareFileSystem                 = prepareFileSystem
 	PrepareFileSystemWithRemoteURL    = prepareFileSystemWithRemoteURL
 	ExtractTarGz                      = extractTarGz
 	GetHelmChartHash                  = getHelmChartHash
@@ -219,6 +220,7 @@ var (
 	GetCredentialsAndCAFiles                 = getCredentialsAndCAFiles
 	GetInstantiatedChartIdentity             = getInstantiatedChartIdentity
 	ChartNameForResourceSummary              = chartNameForResourceSummary
+	GetHelmChartAndRepoName                  = getHelmChartAndRepoName
 	GetHelmChartValuesFrom                   = getHelmChartValuesFrom
 	GetHelmChartInstantiatedValues           = getHelmChartInstantiatedValues
 	LocateChartWithTimeout                   = locateChartWithTimeout

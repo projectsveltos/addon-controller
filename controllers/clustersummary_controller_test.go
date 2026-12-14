@@ -1320,6 +1320,30 @@ var _ = Describe("ClustersummaryController", func() {
 		Expect(items[0].Namespace).To(Equal(clusterSummary.Namespace))
 	})
 
+	It("getCurrentReferences instantiates namespace and name of the Flux source referenced by a helm chart", func() {
+		clusterSummary.Spec.ClusterProfileSpec.HelmCharts = []configv1beta1.HelmChart{
+			{
+				RepositoryURL: "GitRepository://{{ .Cluster.metadata.namespace }}/{{ .Cluster.metadata.name }}-repo/charts/podinfo",
+			},
+		}
+
+		c := fake.NewClientBuilder().WithScheme(scheme).Build()
+
+		clusterSummaryScope := getClusterSummaryScope(c,
+			textlogger.NewLogger(textlogger.NewConfig()), clusterProfile, clusterSummary)
+		reconciler := getClusterSummaryReconciler(nil, nil)
+		set, err := controllers.GetCurrentReferences(reconciler, context.TODO(), clusterSummaryScope)
+		Expect(err).To(BeNil())
+		Expect(set.Len()).To(Equal(1))
+
+		Expect(set.Items()).To(ContainElement(corev1.ObjectReference{
+			APIVersion: sourcev1.GroupVersion.String(),
+			Kind:       sourcev1.GitRepositoryKind,
+			Namespace:  cluster.Namespace,
+			Name:       cluster.Name + "-repo",
+		}))
+	})
+
 	It("reconcileDelete successfully returns when cluster is not found", func() {
 		clusterSummary.Spec.ClusterProfileSpec.HelmCharts = []configv1beta1.HelmChart{
 			{RepositoryURL: randomString(), ChartName: randomString(), ChartVersion: randomString(), ReleaseName: randomString()},

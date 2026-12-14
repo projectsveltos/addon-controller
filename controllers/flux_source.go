@@ -28,6 +28,7 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -77,6 +78,15 @@ func prepareFileSystemWithFluxSource(ctx context.Context, source sourcev1.Source
 	}
 
 	return tmpDir, nil
+}
+
+// newSourceNotFoundError returns the NotFound error to use when getSource finds no Flux source.
+// getSource returns a nil object, and no error, when the source does not exist. Feeding this error
+// to handleReferenceError makes a missing Flux source be handled like any other missing referenced
+// resource: NonRetriableError, unless the reference is optional.
+func newSourceNotFoundError(sourceKind, sourceName string) error {
+	return apierrors.NewNotFound(
+		schema.GroupResource{Group: sourcev1.GroupVersion.Group, Resource: strings.ToLower(sourceKind)}, sourceName)
 }
 
 func getSource(ctx context.Context, c client.Client, namespace, sourceName, sourceKind string,

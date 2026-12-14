@@ -17,7 +17,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
-        go-version: 1.27.4
+        go-version: 1.27.5
     - name: Build
       run: make build
     - name: FMT
@@ -36,7 +36,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
-        go-version: 1.27.4
+        go-version: 1.27.5
     - name: ut
       run: make test
       env:
@@ -49,7 +49,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
-        go-version: 1.27.4
+        go-version: 1.27.5
     - name: fv
       run: make create-cluster fv
       env:
@@ -62,7 +62,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
-        go-version: 1.27.4
+        go-version: 1.27.5
     - name: fv
       run: make create-cluster new-fv
       env:
@@ -75,7 +75,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
-        go-version: 1.27.4
+        go-version: 1.27.5
     - name: fv-sharding
       run: make create-cluster fv-sharding
       env:
@@ -88,7 +88,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
-        go-version: 1.27.4
+        go-version: 1.27.5
     - name: fv-agentless
       run: make create-cluster fv-agentless
       env:
@@ -101,7 +101,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
-        go-version: 1.27.4
+        go-version: 1.27.5
     - name: fv-sveltos-agent-disabled
       run: make create-cluster fv-sveltos-agent-disabled
       env:
@@ -114,7 +114,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
-        go-version: 1.27.4
+        go-version: 1.27.5
     - name: fv-oidc
       run: make create-cluster create-cluster-oidc fv-oidc
       env:
@@ -127,7 +127,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
-        go-version: 1.27.4
+        go-version: 1.27.5
     - name: fv-pullmode
       run: make create-cluster-pullmode fv-pullmode
       env:
@@ -140,7 +140,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
-        go-version: 1.27.4
+        go-version: 1.27.5
     - name: new-fv-pullmode
       run: make create-cluster-pullmode new-fv-pullmode
       env:
@@ -153,7 +153,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
-        go-version: 1.27.4
+        go-version: 1.27.5
     - name: fv
       run: make create-cluster-infra fv-namespace
       env:
@@ -171,7 +171,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
-        go-version: 1.27.4
+        go-version: 1.27.5
     - name: fv-agentless-grouping
       run: make create-cluster-agentless-grouping fv-agentless-grouping
       env:

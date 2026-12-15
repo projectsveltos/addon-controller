@@ -271,6 +271,8 @@ var (
 	DeployDebuggingConfigurationCRD                  = deployDebuggingConfigurationCRD
 	DeployResourceSummaryCRD                         = deployResourceSummaryCRD
 	DeployDriftDetectionManagerInCluster             = deployDriftDetectionManagerInCluster
+	DeployUnstructuredResources                      = deployUnstructuredResources
+	GetAgentFieldManager                             = getAgentFieldManager
 	DeployDriftDetectionManagerInManagedCluster      = deployDriftDetectionManagerInManagedCluster
 	UpdateDeployedGroupVersionKind                   = updateDeployedGroupVersionKind
 	DeployDriftDetectionManagerInManagementCluster   = deployDriftDetectionManagerInManagementCluster

@@ -61,6 +61,7 @@ const (
 	clusterKind   = "Cluster"
 
 	applyPatchFieldManager              = "application/apply-patch"
+	agentNamespaceFieldManager          = "sveltos/agent-namespace"
 	resourceSummaryCRDName              = "resourcesummaries.lib.projectsveltos.io"
 	driftDetectionManagerDeploymentName = "drift-detection-manager"
 	coreAPIVersion                      = "v1"

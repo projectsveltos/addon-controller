@@ -591,7 +591,7 @@ func deployUnstructuredResources(ctx context.Context, restConfig *rest.Config,
 		}
 
 		options := metav1.ApplyOptions{
-			FieldManager: applyPatchFieldManager,
+			FieldManager: getAgentFieldManager(policy),
 			Force:        true,
 		}
 
@@ -604,6 +604,20 @@ func deployUnstructuredResources(ctx context.Context, restConfig *rest.Config,
 	}
 
 	return nil
+}
+
+// getAgentFieldManager returns the field manager to use when applying a Sveltos agent manifest.
+// A ClusterProfile can manage the Namespace the agents are deployed in (to set Pod Security labels
+// for instance). libsveltos applies ClusterProfile resources with the applyPatchFieldManager. If the
+// agent manifest, whose Namespace has no labels, were applied with the same manager and force, the
+// labels set by the ClusterProfile would be removed. Namespace is the only object that needs a
+// distinct manager: other objects are owned by the agent deployment alone, and keeping
+// applyPatchFieldManager for them avoids leaving fields owned by a manager that no longer applies them.
+func getAgentFieldManager(policy *unstructured.Unstructured) string {
+	if policy.GetKind() == namespaceKind {
+		return agentNamespaceFieldManager
+	}
+	return applyPatchFieldManager
 }
 
 func unDeployResourceSummaryInstance(ctx context.Context, clusterNamespace, clusterName, applicant string,

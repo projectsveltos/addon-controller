@@ -117,16 +117,17 @@ var (
 	GetPrerequisiteClusterSummaryKeys    = getPrerequisiteClusterSummaryKeys
 	RequeuePrerequisites                 = (*ClusterSummaryReconciler).requeuePrerequisites
 
-	ConvertResultStatus                 = (*ClusterSummaryReconciler).convertResultStatus
-	RequeueClusterSummaryForReference   = (*ClusterSummaryReconciler).requeueClusterSummaryForReference
-	RequeueClusterPromotionForReference = (*ClusterPromotionReconciler).requeueClusterPromotionForReference
-	SweepClusterPromotionCopies         = (*ClusterPromotionCopiesSweeper).sweep
-	ClusterPromotionUpdateMaps          = (*ClusterPromotionReconciler).updateMaps
-	ClusterPromotionCleanMaps           = (*ClusterPromotionReconciler).cleanMaps
-	RequeueClusterSummaryForCluster     = (*ClusterSummaryReconciler).requeueClusterSummaryForCluster
-	RequeueClusterSummaryForProfile     = (*ClusterSummaryReconciler).requeueClusterSummaryForProfile
-	HandleDeployerError                 = (*ClusterSummaryReconciler).handleDeployerError
-	GetFeatureSummaryForFeatureID       = getFeatureSummaryForFeatureID
+	ConvertResultStatus                      = (*ClusterSummaryReconciler).convertResultStatus
+	RequeueClusterSummaryForReference        = (*ClusterSummaryReconciler).requeueClusterSummaryForReference
+	RequeueClusterPromotionForReference      = (*ClusterPromotionReconciler).requeueClusterPromotionForReference
+	RequeueClusterPromotionForClusterSummary = (*ClusterPromotionReconciler).requeueClusterPromotionForClusterSummary
+	SweepClusterPromotionCopies              = (*ClusterPromotionCopiesSweeper).sweep
+	ClusterPromotionUpdateMaps               = (*ClusterPromotionReconciler).updateMaps
+	ClusterPromotionCleanMaps                = (*ClusterPromotionReconciler).cleanMaps
+	RequeueClusterSummaryForCluster          = (*ClusterSummaryReconciler).requeueClusterSummaryForCluster
+	RequeueClusterSummaryForProfile          = (*ClusterSummaryReconciler).requeueClusterSummaryForProfile
+	HandleDeployerError                      = (*ClusterSummaryReconciler).handleDeployerError
+	GetFeatureSummaryForFeatureID            = getFeatureSummaryForFeatureID
 
 	GetPatchesFrom = getPatchesFrom
 )

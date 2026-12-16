@@ -21,11 +21,13 @@ import (
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
+	"github.com/projectsveltos/addon-controller/lib/clusterops"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	logs "github.com/projectsveltos/libsveltos/lib/logsettings"
 	libsveltosset "github.com/projectsveltos/libsveltos/lib/set"
@@ -70,6 +72,39 @@ func (r *ClusterPromotionReconciler) requeueClusterPromotionForReference(
 	}
 
 	return requests
+}
+
+// requeueClusterPromotionForClusterSummary is a handler.ToRequestsFunc to be used to enqueue the ClusterPromotion
+// owning the ClusterProfile a ClusterSummary was created for. A ClusterPromotion moves to its next stage once the
+// ClusterSummaries of the current one are deployed: it needs to know when they change.
+// ClusterSummaries of a ClusterProfile which does not belong to a ClusterPromotion are ignored.
+func (r *ClusterPromotionReconciler) requeueClusterPromotionForClusterSummary(
+	ctx context.Context, o client.Object,
+) []reconcile.Request {
+
+	clusterProfileName, ok := o.GetLabels()[clusterops.ClusterProfileLabelName]
+	if !ok {
+		// Created for a (namespaced) Profile
+		return nil
+	}
+
+	logger := ctrl.LoggerFrom(ctx).WithValues("clustersummary", fmt.Sprintf("%s/%s", o.GetNamespace(), o.GetName()))
+
+	clusterProfile := &configv1beta1.ClusterProfile{}
+	if err := r.Get(ctx, client.ObjectKey{Name: clusterProfileName}, clusterProfile); err != nil {
+		if !apierrors.IsNotFound(err) {
+			logger.Error(err, "failed to get ClusterProfile", "clusterprofile", clusterProfileName)
+		}
+		return nil
+	}
+
+	clusterPromotionName, ok := clusterProfile.Labels[clusterPromotionNameLabel]
+	if !ok {
+		return nil
+	}
+
+	logger.V(logs.LogDebug).Info(fmt.Sprintf("requeue ClusterPromotion: %s", clusterPromotionName))
+	return []reconcile.Request{{NamespacedName: client.ObjectKey{Name: clusterPromotionName}}}
 }
 
 // updateMaps records the ConfigMaps/Secrets referenced by the ClusterPromotion, replacing

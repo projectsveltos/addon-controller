@@ -101,6 +101,7 @@ type ClusterPromotionReconciler struct {
 // +kubebuilder:rbac:groups=config.projectsveltos.io,resources=clusterpromotions/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=config.projectsveltos.io,resources=clusterpromotions/finalizers,verbs=update
 // +kubebuilder:rbac:groups=config.projectsveltos.io,resources=clusterprofiles,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=config.projectsveltos.io,resources=clustersummaries,verbs=get;list;watch
 // ClusterPromotion creates a copy of the referenced ConfigMaps/Secrets for each stage
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=create;update
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=create;update;delete
@@ -241,6 +242,11 @@ func (r *ClusterPromotionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			builder.WithPredicates(
 				SecretPredicates(mgr.GetLogger().WithValues("predicate", "secretpredicate")),
 			),
+		).
+		// A stage is done once the ClusterSummaries of its ClusterProfile are deployed
+		Watches(&configv1beta1.ClusterSummary{},
+			handler.EnqueueRequestsFromMapFunc(r.requeueClusterPromotionForClusterSummary),
+			builder.WithPredicates(ClusterSummaryDeploymentChangedPredicate{}),
 		).
 		WithOptions(controller.Options{
 			MaxConcurrentReconciles: r.ConcurrentReconciles,

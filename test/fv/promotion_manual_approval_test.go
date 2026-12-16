@@ -217,4 +217,70 @@ data:
 
 		Expect(k8sClient.Delete(context.TODO(), configMap)).To(Succeed())
 	})
+
+	It("Asks for the approval as soon as the clusters of the stage are deployed", Label("Enterprise"), func() {
+		// A stage which is not deployed yet is checked again every two minutes. The promotion is also reconciled when a
+		// ClusterSummary of the stage changes, so it must not need the whole period to notice the clusters are ready.
+		const deployedTimeout = 90 * time.Second
+
+		payloadName := namePrefix + randomString()
+
+		Byf("Create the ConfigMap ClusterPromotion references")
+		configMap := createConfigMapWithPolicy(defaultNamespace, namePrefix+randomString(),
+			fmt.Sprintf(payloadPolicy, payloadName, defaultNamespace))
+		Expect(k8sClient.Create(context.TODO(), configMap)).To(Succeed())
+
+		staging := newManualStage(stagingValue, map[string]string{key: value})
+		production := configv1beta1.Stage{
+			Name: productionValue,
+			ClusterSelector: libsveltosv1beta1.Selector{
+				LabelSelector: metav1.LabelSelector{MatchLabels: map[string]string{key: productionValue}},
+			},
+		}
+
+		Byf("Create a ClusterPromotion whose first stage requires manual approval")
+		clusterPromotion := &configv1beta1.ClusterPromotion{
+			ObjectMeta: metav1.ObjectMeta{Name: namePrefix + randomString()},
+			Spec: configv1beta1.ClusterPromotionSpec{
+				ProfileSpec: configv1beta1.ProfileSpec{
+					PolicyRefs: []configv1beta1.PolicyRef{
+						{
+							Namespace: configMap.Namespace,
+							Name:      configMap.Name,
+							Kind:      string(libsveltosv1beta1.ConfigMapReferencedResourceKind),
+						},
+					},
+				},
+				Stages: []configv1beta1.Stage{staging, production},
+			},
+		}
+		Expect(k8sClient.Create(context.TODO(), clusterPromotion)).To(Succeed())
+
+		Byf("Verify the promotion is paused on stage %s, waiting for approval, in less than %s",
+			staging.Name, deployedTimeout)
+		Eventually(func() bool {
+			return isAwaitingApproval(clusterPromotion.Name, staging.Name)
+		}, deployedTimeout, pollingInterval).Should(BeTrue())
+
+		Byf("Deleting ClusterPromotion %s", clusterPromotion.Name)
+		Expect(k8sClient.Delete(context.TODO(), getClusterPromotion(clusterPromotion.Name))).To(Succeed())
+
+		Byf("Verify ClusterProfiles are deleted")
+		Eventually(func() bool {
+			for _, stageName := range []string{staging.Name, production.Name} {
+				clusterProfile := &configv1beta1.ClusterProfile{}
+				err := k8sClient.Get(context.TODO(),
+					types.NamespacedName{Name: fmt.Sprintf("%s-%s", clusterPromotion.Name, stageName)}, clusterProfile)
+				if err == nil && clusterProfile.DeletionTimestamp.IsZero() {
+					return false
+				}
+				if err != nil && !apierrors.IsNotFound(err) {
+					return false
+				}
+			}
+			return true
+		}, timeout, pollingInterval).Should(BeTrue())
+
+		Expect(k8sClient.Delete(context.TODO(), configMap)).To(Succeed())
+	})
 })

@@ -641,8 +641,8 @@ github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2 h1:Jamvg5psRI
 github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
 github.com/poy/onpar v1.1.2 h1:QaNrNiZx0+Nar5dLgTVp5mXkyoVFIbepjyEoGSnhbAY=
 github.com/poy/onpar v1.1.2/go.mod h1:6X8FLNoxyr9kkmnlqpK6LSoiOtrO6MICtWwEuWkLjzg=
-github.com/projectsveltos/libsveltos v1.18.1-0.20261215165737-69e6efd03da2 h1:l6mzaL8fOpH7Ftto1kBdDdg59qBzYgyc8A7NWkN+k88=
-github.com/projectsveltos/libsveltos v1.18.1-0.20261215165737-69e6efd03da2/go.mod h1:SEdpf2TgykL1Jm1NckNk9yOtDcnAJN2GzKRczHk2Re0=
+github.com/projectsveltos/libsveltos v1.18.1-0.20261216090216-a3184498b0a9 h1:cszO1AQzBlbypL+UjUy/yxc/SGWwHTCsfQQUS43NQic=
+github.com/projectsveltos/libsveltos v1.18.1-0.20261216090216-a3184498b0a9/go.mod h1:SEdpf2TgykL1Jm1NckNk9yOtDcnAJN2GzKRczHk2Re0=
 github.com/projectsveltos/lua-utils/glua-json v0.0.0-20251212200258-2b3cdcb7c0f5 h1:khnc+994UszxZYu69J+R5FKiLA/Nk1JQj0EYAkwTWz0=
 github.com/projectsveltos/lua-utils/glua-json v0.0.0-20251212200258-2b3cdcb7c0f5/go.mod h1:yVL8KQFa9tmcxgwl9nwIMtKgtmIVC1zaFRSCfOwYvPY=
 github.com/projectsveltos/lua-utils/glua-runes v0.0.0-20251212200258-2b3cdcb7c0f5 h1:YbsebwRwTRhV8QacvEAdFqxcxHdeu7JTVtsBovbkgos=

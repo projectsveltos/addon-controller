@@ -92,6 +92,7 @@ var (
 	UpdateFeatureStatus                  = (*ClusterSummaryReconciler).updateFeatureStatus
 	UpdateStatusWithMissingLicenseError  = (*ClusterSummaryReconciler).updateStatusWithMissingLicenseError
 	DeployFeature                        = (*ClusterSummaryReconciler).deployFeature
+	SetLastHandledRequest                = (*ClusterSummaryReconciler).setLastHandledRequest
 	UndeployFeature                      = (*ClusterSummaryReconciler).undeployFeature
 	GetCurrentReferences                 = (*ClusterSummaryReconciler).getCurrentReferences
 	IsPaused                             = (*ClusterSummaryReconciler).isPaused

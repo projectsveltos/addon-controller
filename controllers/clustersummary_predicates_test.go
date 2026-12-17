@@ -482,6 +482,31 @@ var _ = Describe("Clustersummary Predicates: ClusterSummaryPredicate", func() {
 		Expect(result).To(BeTrue())
 	})
 
+	It("Update returns true when request annotation is added or its value changes", func() {
+		clusterSummaryPredicate := controllers.ClusterSummaryPredicate{Logger: logger}
+
+		oldClusterSummary := clusterSummary.DeepCopy()
+
+		clusterSummary.Annotations = map[string]string{configv1beta1.ProfileRequestAnnotation: randomString()}
+
+		e := event.UpdateEvent{
+			ObjectNew: clusterSummary,
+			ObjectOld: oldClusterSummary,
+		}
+
+		Expect(clusterSummaryPredicate.Update(e)).To(BeTrue())
+
+		oldClusterSummary = clusterSummary.DeepCopy()
+		clusterSummary.Annotations[configv1beta1.ProfileRequestAnnotation] = randomString()
+
+		e = event.UpdateEvent{
+			ObjectNew: clusterSummary,
+			ObjectOld: oldClusterSummary,
+		}
+
+		Expect(clusterSummaryPredicate.Update(e)).To(BeTrue())
+	})
+
 	It("Update returns false when only an unrelated annotation changes", func() {
 		clusterSummaryPredicate := controllers.ClusterSummaryPredicate{Logger: logger}
 

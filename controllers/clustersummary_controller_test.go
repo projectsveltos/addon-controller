@@ -239,6 +239,36 @@ var _ = Describe("ClustersummaryController", func() {
 			textlogger.NewLogger(textlogger.NewConfig()))).To(BeTrue())
 	})
 
+	It("setLastHandledRequest reports the request annotation the ClusterSummary has", func() {
+		initObjects := []client.Object{clusterSummary}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(initObjects...).WithObjects(initObjects...).Build()
+
+		clusterSummaryScope, err := scope.NewClusterSummaryScope(&scope.ClusterSummaryScopeParams{
+			Client:         c,
+			Logger:         textlogger.NewLogger(textlogger.NewConfig()),
+			ClusterSummary: clusterSummary,
+			ControllerName: testControllerNameSummary,
+		})
+		Expect(err).To(BeNil())
+
+		reconciler := &controllers.ClusterSummaryReconciler{Client: c, Scheme: scheme}
+
+		// No request annotation: nothing to report
+		controllers.SetLastHandledRequest(reconciler, clusterSummaryScope)
+		Expect(clusterSummary.Status.LastHandledRequest).To(BeEmpty())
+
+		request := randomString()
+		clusterSummary.Annotations = map[string]string{configv1beta1.ProfileRequestAnnotation: request}
+		controllers.SetLastHandledRequest(reconciler, clusterSummaryScope)
+		Expect(clusterSummary.Status.LastHandledRequest).To(Equal(request))
+
+		// A new request is reported once the ClusterSummary reconciles again
+		request = randomString()
+		clusterSummary.Annotations[configv1beta1.ProfileRequestAnnotation] = request
+		controllers.SetLastHandledRequest(reconciler, clusterSummaryScope)
+		Expect(clusterSummary.Status.LastHandledRequest).To(Equal(request))
+	})
+
 	It("updateChartMap updates chartMap always but in DryRun mode", func() {
 		clusterSummary.Spec.ClusterProfileSpec.SyncMode = configv1beta1.SyncModeContinuous
 		clusterSummary.Spec.ClusterProfileSpec.HelmCharts = []configv1beta1.HelmChart{

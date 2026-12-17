@@ -324,6 +324,15 @@ type ClusterSummaryStatus struct {
 	// +optional
 	FeatureSummaries []FeatureSummary `json:"featureSummaries,omitempty"`
 
+	// LastHandledRequest is the value of the profile.projectsveltos.io/request annotation
+	// the ClusterSummary had the last time it was reconciled with all its features deployed and in sync
+	// with the current configuration (spec and content of the referenced resources).
+	// A client changes what is deployed, then sets a new value for the annotation on the
+	// Profile/ClusterProfile: once LastHandledRequest is equal to that value, FeatureSummaries
+	// describes the outcome of the change.
+	// +optional
+	LastHandledRequest string `json:"lastHandledRequest,omitempty"`
+
 	// DeployedGVKs reports the list of GVKs deployed by ClusterSummary
 	// in a managed cluster
 	// +listType=map

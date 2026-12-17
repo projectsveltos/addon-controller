@@ -52,6 +52,18 @@ const (
 	// the value on the Profile/ClusterProfile takes precedence.
 	// Ignored for Profiles/ClusterProfiles with SyncMode OneTime.
 	ProfileRedeployAnnotation = "profile.projectsveltos.io/redeploy"
+
+	// ProfileRequestAnnotation is the annotation that, when set on a Profile or ClusterProfile,
+	// lets a client know when the ClusterSummary instances it manages have deployed what it asked.
+	// Any value is accepted. Like all the other annotations, it is copied to the ClusterSummary
+	// instances. Once a ClusterSummary has reconciled, with all its features deployed and in sync with the
+	// current configuration (the spec and the content of the referenced resources), it reports the value
+	// of the annotation it reconciled with in Status.LastHandledRequest.
+	// A client changes what is deployed (the spec, the content of a referenced resource) and then sets a
+	// new value: when Status.LastHandledRequest of a ClusterSummary is equal to that value, the status
+	// of the ClusterSummary describes the change. Until then, it might still describe what was deployed before.
+	// It does not trigger a redeployment.
+	ProfileRequestAnnotation = "profile.projectsveltos.io/request"
 )
 
 type DryRunReconciliationError struct{}

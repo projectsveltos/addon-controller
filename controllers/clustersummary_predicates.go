@@ -389,10 +389,13 @@ func (p ClusterSummaryPredicate) Update(e event.UpdateEvent) bool {
 	}
 
 	// ProfileRedeployAnnotation is part of the hash: a change forces a redeployment, which
-	// can only happen if the ClusterSummary is reconciled
+	// can only happen if the ClusterSummary is reconciled.
+	// ProfileRequestAnnotation is not part of the hash, but the request must be reported in the status
+	// once the ClusterSummary has been reconciled.
 	newAnnot := newClusterSummary.GetAnnotations()
 	oldAnnot := oldClusterSummary.GetAnnotations()
-	for _, key := range []string{retriggerAnnotation, configv1beta1.ProfileRedeployAnnotation} {
+	for _, key := range []string{retriggerAnnotation, configv1beta1.ProfileRedeployAnnotation,
+		configv1beta1.ProfileRequestAnnotation} {
 		if oldAnnot[key] != newAnnot[key] {
 			log.V(logs.LogVerbose).Info(fmt.Sprintf("Annotation %s changed. Reconciling ClusterSummary.", key))
 			return true

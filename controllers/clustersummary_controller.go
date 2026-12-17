@@ -594,6 +594,8 @@ func (r *ClusterSummaryReconciler) reconcileNormal(ctx context.Context,
 
 	if !r.shouldReconcile(clusterSummaryScope, logger) {
 		logger.V(logs.LogInfo).Info("ClusterSummary does not need a reconciliation")
+		// Nothing is left to deploy: the request is handled
+		r.setLastHandledRequest(clusterSummaryScope)
 		return reconcile.Result{}, nil
 	}
 
@@ -797,6 +799,9 @@ func (r *ClusterSummaryReconciler) proceedDeployingClusterSummary(ctx context.Co
 		return reconcile.Result{RequeueAfter: dryRunRequeueAfter}, nil
 	}
 
+	// All features are deployed and in sync with the configuration read in this very reconciliation
+	r.setLastHandledRequest(clusterSummaryScope)
+
 	// If any PolicyRef or KustomizationRef uses a URL source, schedule a periodic
 	// re-fetch so that remote content changes are detected even without a Kubernetes
 	// watch event.
@@ -814,6 +819,15 @@ func (r *ClusterSummaryReconciler) proceedDeployingClusterSummary(ctx context.Co
 	}
 
 	return reconcile.Result{}, nil
+}
+
+// setLastHandledRequest records in the status the request the ClusterSummary was reconciled with.
+// It must be called only when all the features are deployed and in sync with the current configuration, so
+// that a client which changed the configuration and then set the request annotation, knows
+// the status describes the outcome of the change.
+func (r *ClusterSummaryReconciler) setLastHandledRequest(clusterSummaryScope *scope.ClusterSummaryScope) {
+	clusterSummary := clusterSummaryScope.ClusterSummary
+	clusterSummary.Status.LastHandledRequest = clusterSummary.Annotations[configv1beta1.ProfileRequestAnnotation]
 }
 
 // setNextReconcileTime sets NextReconcileTime on the ClusterSummary status

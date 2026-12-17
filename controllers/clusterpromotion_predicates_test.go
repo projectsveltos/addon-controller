@@ -86,6 +86,13 @@ var _ = Describe("ClusterPromotion Predicates: ClusterSummaryDeploymentChangedPr
 		Expect(predicate.Update(event.UpdateEvent{ObjectOld: failed, ObjectNew: newFailed})).To(BeTrue())
 	})
 
+	It("reconciles when the ClusterSummary reports it handled a request", func() {
+		newClusterSummary := clusterSummary.DeepCopy()
+		newClusterSummary.Status.LastHandledRequest = randomString()
+
+		Expect(predicate.Update(event.UpdateEvent{ObjectOld: clusterSummary, ObjectNew: newClusterSummary})).To(BeTrue())
+	})
+
 	It("reconciles when a feature is added", func() {
 		newClusterSummary := clusterSummary.DeepCopy()
 		newClusterSummary.Status.FeatureSummaries = append(newClusterSummary.Status.FeatureSummaries,
@@ -94,11 +101,11 @@ var _ = Describe("ClusterPromotion Predicates: ClusterSummaryDeploymentChangedPr
 		Expect(predicate.Update(event.UpdateEvent{ObjectOld: clusterSummary, ObjectNew: newClusterSummary})).To(BeTrue())
 	})
 
-	It("reconciles when the spec changes", func() {
+	It("does not reconcile when only the spec changes: the status still describes the previous spec", func() {
 		newClusterSummary := clusterSummary.DeepCopy()
 		newClusterSummary.Generation++
 
-		Expect(predicate.Update(event.UpdateEvent{ObjectOld: clusterSummary, ObjectNew: newClusterSummary})).To(BeTrue())
+		Expect(predicate.Update(event.UpdateEvent{ObjectOld: clusterSummary, ObjectNew: newClusterSummary})).To(BeFalse())
 	})
 
 	It("does not reconcile when only what the ClusterPromotion does not look at changes", func() {

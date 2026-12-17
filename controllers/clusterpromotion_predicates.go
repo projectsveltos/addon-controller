@@ -29,8 +29,12 @@ import (
 // ClusterSummaryDeploymentChangedPredicate lets ClusterPromotionReconciler react to the ClusterSummaries created for
 // the ClusterProfiles of a ClusterPromotion. A stage is done once its clusters are deployed: without this, the
 // ClusterPromotion would notice it only the next time its periodic requeue fires.
-// Only changes which can alter that answer trigger a reconciliation: a ClusterSummary is created or deleted, its spec
-// changes, or the state of one of its features changes. Other status updates (timestamps, hashes of resources) do not.
+// Only changes which can alter that answer trigger a reconciliation: a ClusterSummary is created or deleted, the
+// state of one of its features changes, or it reports it handled a new request. Other status updates (timestamps, hashes of resources) do not.
+// A change of the spec does not trigger a reconciliation: the status of the ClusterSummary still describes what was
+// deployed before the change, until the ClusterSummary has been reconciled. A ClusterPromotion which updates the
+// ClusterProfile of a stage (to add the PostDelayHealthChecks) would otherwise read that stale status, consider the
+// stage deployed and advance before the new checks run.
 type ClusterSummaryDeploymentChangedPredicate struct {
 	predicate.Funcs
 }
@@ -67,7 +71,8 @@ func (ClusterSummaryDeploymentChangedPredicate) Delete(e event.DeleteEvent) bool
 	return ok
 }
 
-// Update implements default UpdateEvent filter: reconcile when the spec or the state of a feature changed
+// Update implements default UpdateEvent filter: reconcile when the state of a feature changed, or the ClusterSummary
+// reports it handled a new request (the configuration is deployed, even if no feature changed state)
 func (ClusterSummaryDeploymentChangedPredicate) Update(e event.UpdateEvent) bool {
 	oldClusterSummary, oldOk := e.ObjectOld.(*configv1beta1.ClusterSummary)
 	newClusterSummary, newOk := e.ObjectNew.(*configv1beta1.ClusterSummary)
@@ -75,8 +80,7 @@ func (ClusterSummaryDeploymentChangedPredicate) Update(e event.UpdateEvent) bool
 		return false
 	}
 
-	// The generation changes when the spec does: the ClusterSummary is not in sync with its ClusterProfile anymore
-	if oldClusterSummary.Generation != newClusterSummary.Generation {
+	if oldClusterSummary.Status.LastHandledRequest != newClusterSummary.Status.LastHandledRequest {
 		return true
 	}
 

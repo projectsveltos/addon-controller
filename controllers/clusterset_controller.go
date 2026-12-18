@@ -164,7 +164,7 @@ func (r *ClusterSetReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&libsveltosv1beta1.SveltosCluster{},
 			handler.EnqueueRequestsFromMapFunc(r.requeueClusterSetForSveltosCluster),
 			builder.WithPredicates(
-				predicates.SveltosClusterPredicates(mgr.GetLogger().WithValues("predicate", "sveltosclusterpredicate")),
+				predicates.SveltosClusterSetPredicates(mgr.GetLogger().WithValues("predicate", "sveltosclustersetpredicate")),
 			),
 		).
 		Build(r)

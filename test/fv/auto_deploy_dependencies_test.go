@@ -33,14 +33,13 @@ import (
 )
 
 const (
-	disallowLatestTag = `apiVersion: kyverno.io/v1
-kind: ClusterPolicy
+	disallowLatestTag = `apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
 metadata:
   name: disallow-latest-tag
   annotations:
     policies.kyverno.io/title: Disallow Latest Tag
     policies.kyverno.io/category: Best Practices
-    policies.kyverno.io/minversion: 1.6.0
     policies.kyverno.io/severity: medium
     policies.kyverno.io/subject: Pod
     policies.kyverno.io/description: >-
@@ -49,45 +48,28 @@ metadata:
       a specific version of an application Pod. This policy validates that the image
       specifies a tag and that it is not called latest.
 spec:
-  validationFailureAction: Audit
-  background: true
-  rules:
-  - name: require-image-tag
-    match:
-      any:
-      - resources:
-          kinds:
-          - Pod
-    validate:
-      message: "An image tag is required."
-      foreach:
-        - list: "request.object.spec.containers"
-          pattern:
-            image: "*:*"
-        - list: "request.object.spec.initContainers"
-          pattern:
-            image: "*:*"
-        - list: "request.object.spec.ephemeralContainers"
-          pattern:
-            image: "*:*"
-  - name: validate-image-tag
-    match:
-      any:
-      - resources:
-          kinds:
-          - Pod
-    validate:
-      message: "Using a mutable image tag e.g. 'latest' is not allowed."
-      foreach:
-        - list: "request.object.spec.containers"
-          pattern:
-            image: "!*:latest"
-        - list: "request.object.spec.initContainers"
-          pattern:
-            image: "!*:latest"
-        - list: "request.object.spec.ephemeralContainers"
-          pattern:
-            image: "!*:latest"`
+  validationActions:
+  - Audit
+  evaluation:
+    background:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["pods"]
+  variables:
+  - name: allContainers
+    expression: >-
+      object.spec.containers +
+      object.spec.?initContainers.orValue([]) +
+      object.spec.?ephemeralContainers.orValue([])
+  validations:
+  - expression: variables.allContainers.all(c, c.image.substring(c.image.lastIndexOf('/') + 1).contains(':'))
+    message: "An image tag is required."
+  - expression: variables.allContainers.all(c, !c.image.endsWith(':latest'))
+    message: "Using a mutable image tag e.g. 'latest' is not allowed."`
 )
 
 var _ = Describe("Feature", func() {
@@ -174,7 +156,7 @@ var _ = Describe("Feature", func() {
 				nil, charts)
 
 			policies := []policy{
-				{kind: "ClusterPolicy", name: "disallow-latest-tag", namespace: "", group: "kyverno.io"},
+				{kind: "ValidatingPolicy", name: "disallow-latest-tag", namespace: "", group: "policies.kyverno.io"},
 			}
 
 			verifyClusterConfiguration(configv1beta1.ClusterProfileKind, policyClusterProfile.Name,

@@ -133,7 +133,7 @@ var _ = Describe("Feature", Serial, func() {
 					RepositoryURL:    jetstackURL,
 					RepositoryName:   jetstackName,
 					ChartName:        jetstackCertManagerChart,
-					ChartVersion:     certManagerVersion1212,
+					ChartVersion:     certManagerVersion1220,
 					ReleaseName:      certManager,
 					ReleaseNamespace: certManager,
 					HelmChartAction:  configv1beta1.HelmChartActionInstall,
@@ -145,7 +145,7 @@ var _ = Describe("Feature", Serial, func() {
 					RepositoryURL:    "https://helm.nginx.com/stable/",
 					RepositoryName:   "nginx-stable",
 					ChartName:        "nginx-stable/nginx-ingress",
-					ChartVersion:     nginxVersion291,
+					ChartVersion:     nginxVersion292,
 					ReleaseName:      nginxLatestRelease,
 					ReleaseNamespace: nginxNamespace,
 					HelmChartAction:  configv1beta1.HelmChartActionInstall,
@@ -176,7 +176,7 @@ var _ = Describe("Feature", Serial, func() {
 
 		charts := []configv1beta1.Chart{
 			{ReleaseName: kongRepoName, ChartVersion: kongVersion341, Namespace: kongRepoName},
-			{ReleaseName: nginxLatestRelease, ChartVersion: nginxVersion291, Namespace: nginxNamespace},
+			{ReleaseName: nginxLatestRelease, ChartVersion: nginxVersion292, Namespace: nginxNamespace},
 		}
 
 		verifyClusterConfiguration(configv1beta1.ClusterProfileKind, clusterProfile.Name,

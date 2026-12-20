@@ -72,7 +72,7 @@ var _ = Describe("Helm", Serial, func() {
 					RepositoryURL:    prometheusCommunityURL,
 					RepositoryName:   prometheusCommunityName,
 					ChartName:        prometheusChartName,
-					ChartVersion:     prometheusVersion300,
+					ChartVersion:     prometheusVersion3131,
 					ReleaseName:      prometheusRelease,
 					ReleaseNamespace: prometheusRelease,
 					HelmChartAction:  configv1beta1.HelmChartActionInstall,
@@ -81,7 +81,7 @@ var _ = Describe("Helm", Serial, func() {
 					RepositoryURL:    "https://grafana-community.github.io/helm-charts",
 					RepositoryName:   grafanaRepoName,
 					ChartName:        grafanaChartName,
-					ChartVersion:     grafanaVersion1450,
+					ChartVersion:     grafanaVersion1550,
 					ReleaseName:      grafanaRepoName,
 					ReleaseNamespace: grafanaRepoName,
 					HelmChartAction:  configv1beta1.HelmChartActionInstall,
@@ -145,8 +145,8 @@ var _ = Describe("Helm", Serial, func() {
 			libsveltosv1beta1.FeatureHelm)
 
 		charts := []configv1beta1.Chart{
-			{ReleaseName: grafanaRepoName, ChartVersion: grafanaVersion1450, Namespace: grafanaRepoName},
-			{ReleaseName: prometheusRelease, ChartVersion: prometheusVersion300, Namespace: prometheusRelease},
+			{ReleaseName: grafanaRepoName, ChartVersion: grafanaVersion1550, Namespace: grafanaRepoName},
+			{ReleaseName: prometheusRelease, ChartVersion: prometheusVersion3131, Namespace: prometheusRelease},
 		}
 
 		verifyClusterConfiguration(configv1beta1.ClusterProfileKind, clusterProfile.Name,

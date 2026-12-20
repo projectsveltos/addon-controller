@@ -77,13 +77,13 @@ var _ = Describe("Helm CRDs", func() {
 		Byf("Verifying the CRD only present in newer Gateway API bundles does not exist yet")
 		Expect(crdExists(workloadClient, gatewayListenerSetsCRDName)).To(BeFalse())
 
-		Byf("Changing ClusterProfile %s to require Envoy Gateway %s", clusterProfile.Name, envoyGatewayVersion1100)
+		Byf("Changing ClusterProfile %s to require Envoy Gateway %s", clusterProfile.Name, envoyGatewayVersion1101)
 		currentClusterProfile := &configv1beta1.ClusterProfile{}
 		err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			Expect(k8sClient.Get(context.TODO(),
 				types.NamespacedName{Name: clusterProfile.Name}, currentClusterProfile)).To(Succeed())
 			currentClusterProfile.Spec.HelmCharts = []configv1beta1.HelmChart{
-				newEnvoyGatewayChart(envoyGatewayVersion1100),
+				newEnvoyGatewayChart(envoyGatewayVersion1101),
 			}
 			return k8sClient.Update(context.TODO(), currentClusterProfile)
 		})
@@ -100,7 +100,7 @@ var _ = Describe("Helm CRDs", func() {
 		verifyFeatureStatusIsProvisioned(kindWorkloadCluster.GetNamespace(), clusterSummary.Name, libsveltosv1beta1.FeatureHelm)
 
 		charts := []configv1beta1.Chart{
-			{ReleaseName: envoyGatewayRelease, ChartVersion: envoyGatewayVersion1100, Namespace: envoyGatewayNamespace},
+			{ReleaseName: envoyGatewayRelease, ChartVersion: envoyGatewayVersion1101, Namespace: envoyGatewayNamespace},
 		}
 		verifyClusterConfiguration(configv1beta1.ClusterProfileKind, clusterProfile.Name,
 			clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName, libsveltosv1beta1.FeatureHelm,

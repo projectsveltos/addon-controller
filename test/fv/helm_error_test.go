@@ -105,7 +105,7 @@ var _ = Describe("HelmSourceIntegrity", func() {
 					RepositoryURL:    jetstackURL,
 					RepositoryName:   jetstackName,
 					ChartName:        jetstackCertManagerChart,
-					ChartVersion:     certManagerVersion1212,
+					ChartVersion:     certManagerVersion1220,
 					ReleaseName:      certManager,
 					ReleaseNamespace: certManager,
 					HelmChartAction:  configv1beta1.HelmChartActionInstall,

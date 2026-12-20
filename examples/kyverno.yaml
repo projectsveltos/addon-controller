@@ -3,7 +3,7 @@
 # value taken from CAPI cluster and set to be same of number of control plane nodes
 # Following ClusterProfile it will also deploy the content of the referenced
 # ConfigMap default/disallow-latest-tagy. Such ConfigMap contains a Kyverno
-# ClusterPolicy that create an audit for every Pod whose image tag set to latest
+# ValidatingPolicy that create an audit for every Pod whose image tag set to latest
 apiVersion: config.projectsveltos.io/v1beta1
 kind: ClusterProfile
 metadata:
@@ -31,7 +31,7 @@ spec:
       reportsController:
         replicas: 3
   policyRefs:
-  - name: disallow-latest-tag # contains Kyverno ClusterPolicy
+  - name: disallow-latest-tag # contains Kyverno ValidatingPolicy
     namespace: default
     kind: ConfigMap
 
@@ -44,8 +44,8 @@ metadata:
   namespace: default
 data:
   kyverno.yaml: |
-    apiVersion: kyverno.io/v1
-    kind: ClusterPolicy
+    apiVersion: policies.kyverno.io/v1
+    kind: ValidatingPolicy
     metadata:
       name: disallow-latest-tag
       annotations:
@@ -57,30 +57,27 @@ data:
           The ':latest' tag is mutable and can lead to unexpected errors if the
           image changes. A best practice is to use an immutable tag that maps to
           a specific version of an application Pod. This policy validates that the image
-          specifies a tag and that it is not called `latest`.      
+          specifies a tag and that it is not called `latest`.
     spec:
-      validationFailureAction: audit
-      background: true
-      rules:
-      - name: require-image-tag
-        match:
-          resources:
-            kinds:
-            - Pod
-        validate:
-          message: "An image tag is required."
-          pattern:
-            spec:
-              containers:
-              - image: "*:*"
-      - name: validate-image-tag
-        match:
-          resources:
-            kinds:
-            - Pod
-        validate:
-          message: "Using a mutable image tag e.g. 'latest' is not allowed."
-          pattern:
-            spec:
-              containers:
-              - image: "!*:latest"
+      validationActions:
+      - Audit
+      evaluation:
+        background:
+          enabled: true
+      matchConstraints:
+        resourceRules:
+        - apiGroups: [""]
+          apiVersions: ["v1"]
+          operations: ["CREATE", "UPDATE"]
+          resources: ["pods"]
+      variables:
+      - name: allContainers
+        expression: >-
+          object.spec.containers +
+          object.spec.?initContainers.orValue([]) +
+          object.spec.?ephemeralContainers.orValue([])
+      validations:
+      - expression: variables.allContainers.all(c, c.image.substring(c.image.lastIndexOf('/') + 1).contains(':'))
+        message: "An image tag is required."
+      - expression: variables.allContainers.all(c, !c.image.endsWith(':latest'))
+        message: "Using a mutable image tag e.g. 'latest' is not allowed."

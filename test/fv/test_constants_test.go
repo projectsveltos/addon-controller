@@ -32,13 +32,13 @@ const (
 	prometheusCommunityURL  = "https://prometheus-community.github.io/helm-charts"
 	prometheusCommunityName = "prometheus-community"
 	prometheusChartName     = "prometheus-community/prometheus"
-	prometheusVersion300    = "30.0.0"
+	prometheusVersion3131   = "31.3.1"
 	prometheusRelease       = "prometheus"
 
 	// Grafana chart details
 	grafanaRepoName     = "grafana"
 	grafanaChartName    = "grafana/grafana"
-	grafanaVersion1450  = "14.5.0"
+	grafanaVersion1550  = "15.5.0"
 	grafanaVersion10515 = "10.5.15"
 
 	// Jetstack/cert-manager chart details
@@ -46,7 +46,7 @@ const (
 	jetstackName             = "jetstack"
 	jetstackCertManagerChart = "jetstack/cert-manager"
 	certManager              = "cert-manager"
-	certManagerVersion1212   = "v1.21.2"
+	certManagerVersion1220   = "v1.22.0"
 
 	// Kong chart details
 	kongRepoName   = "kong"
@@ -68,7 +68,7 @@ const (
 	// NGINX chart details
 	nginxLatestRelease = "nginx-latest"
 	nginxNamespace     = "nginx"
-	nginxVersion291    = "2.9.1"
+	nginxVersion292    = "2.9.2"
 
 	// Release names
 	airflowRelease = "airflow"
@@ -115,7 +115,7 @@ const (
 	envoyGatewayRelease         = "eg"
 	envoyGatewayNamespace       = "envoy-gateway-system"
 	envoyGatewayVersion174      = "v1.7.4"
-	envoyGatewayVersion1100     = "v1.10.0"
+	envoyGatewayVersion1101     = "v1.10.1"
 	gatewayAPIBundleVersionKey  = "gateway.networking.k8s.io/bundle-version"
 	gatewayAPIBundleVersion141  = "v1.4.1"
 	gatewayAPIBundleVersion161  = "v1.6.1"

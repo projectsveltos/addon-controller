@@ -158,25 +158,6 @@ func Run() {
 
 	ctx := ctrl.SetupSignalHandler()
 
-	shutdownOtel, err := sveltosotel.Init(ctx, sveltosotel.Config{
-		ServiceName:    otelServiceName,
-		ServiceVersion: version,
-		OTLPEndpoint:   otelEndpoint,
-		OTLPInsecure:   otelInsecure,
-		SampleRatio:    otelSampleRatio,
-	})
-	if err != nil {
-		setupLog.Error(err, "unable to initialize OpenTelemetry")
-		os.Exit(1)
-	}
-	defer func() {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), otelShutdownTimeout)
-		defer cancel()
-		if err := shutdownOtel(shutdownCtx); err != nil {
-			setupLog.Error(err, "failed shutting down OpenTelemetry")
-		}
-	}()
-
 	setControllersConfiguration(sveltosNamespace)
 
 	if isInitContainer() {
@@ -184,15 +165,19 @@ func Run() {
 		os.Exit(0)
 	}
 
+	shutdownOtel := initOpenTelemetry(ctx)
+
 	mgr, err := ctrl.NewManager(restConfig, ctrlOptions)
 	if err != nil {
 		setupLog.Error(err, "unable to start manager")
+		shutdownOtel()
 		os.Exit(1)
 	}
 
 	dc, err := discovery.NewDiscoveryClientForConfig(mgr.GetConfig())
 	if err != nil {
 		setupLog.Error(err, "unable to get discovery client")
+		shutdownOtel()
 		os.Exit(1)
 	}
 	// Setup the context that's going to be used in controllers and for the manager.
@@ -227,7 +212,30 @@ func Run() {
 	setupLog.Info("starting manager")
 	if err := mgr.Start(ctx); err != nil {
 		setupLog.Error(err, "problem running manager")
+		shutdownOtel()
 		os.Exit(1)
+	}
+	shutdownOtel()
+}
+
+func initOpenTelemetry(ctx context.Context) func() {
+	shutdownOtel, err := sveltosotel.Init(ctx, sveltosotel.Config{
+		ServiceName:    otelServiceName,
+		ServiceVersion: version,
+		OTLPEndpoint:   otelEndpoint,
+		OTLPInsecure:   otelInsecure,
+		SampleRatio:    otelSampleRatio,
+	})
+	if err != nil {
+		setupLog.Error(err, "unable to initialize OpenTelemetry")
+		os.Exit(1)
+	}
+	return func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), otelShutdownTimeout)
+		defer cancel()
+		if err := shutdownOtel(shutdownCtx); err != nil {
+			setupLog.Error(err, "failed shutting down OpenTelemetry")
+		}
 	}
 }
 
@@ -412,6 +420,10 @@ func initFlags(fs *pflag.FlagSet) {
 
 	fs.IntVar(&luaRegistrySize, "lua-registry-size", lua.RegistrySize, "Call stack size. This defaults to lua.RegistrySize")
 
+	initOtelFlags(fs)
+}
+
+func initOtelFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&otelEndpoint, "otel-endpoint", "",
 		"OTLP gRPC endpoint for OpenTelemetry traces (e.g. localhost:4317). Disabled when empty.")
 	fs.BoolVar(&otelInsecure, "otel-insecure", false,

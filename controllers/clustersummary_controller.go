@@ -185,6 +185,10 @@ func (r *ClusterSummaryReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		attribute.String("sveltos.clustersummary", req.Name))
 	defer func() { sveltosotel.EndSpan(span, reterr) }()
 
+	return r.reconcile(ctx, req)
+}
+
+func (r *ClusterSummaryReconciler) reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, reterr error) {
 	logger := ctrl.LoggerFrom(ctx)
 	logger.V(logs.LogDebug).Info("Reconciling")
 

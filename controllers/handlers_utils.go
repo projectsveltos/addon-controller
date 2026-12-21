@@ -50,9 +50,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 
+	"go.opentelemetry.io/otel/attribute"
+
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
 	"github.com/projectsveltos/addon-controller/controllers/chartmanager"
 	"github.com/projectsveltos/addon-controller/lib/clusterops"
+	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	"github.com/projectsveltos/libsveltos/lib/clustercache"
 	"github.com/projectsveltos/libsveltos/lib/clusterproxy"
@@ -544,6 +547,12 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 	conflictErrorMsg := ""
 	errorMsg := ""
 	reports = make([]libsveltosv1beta1.ResourceReport, 0)
+	ctx, span := sveltosotel.StartSpan(ctx, "resources.deploy_unstructured",
+		attribute.Int("sveltos.resource_count", len(referencedUnstructured)),
+		attribute.String("sveltos.feature", string(featureID)),
+		attribute.Bool("sveltos.mgmt_cluster", deployingToMgmtCluster))
+	defer func() { sveltosotel.EndSpan(span, err) }()
+
 	for i := range referencedUnstructured {
 		policy := referencedUnstructured[i]
 

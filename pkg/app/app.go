@@ -66,6 +66,7 @@ import (
 	"github.com/projectsveltos/addon-controller/controllers"
 	"github.com/projectsveltos/addon-controller/controllers/dependencymanager"
 	"github.com/projectsveltos/addon-controller/internal/telemetry"
+	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	"github.com/projectsveltos/libsveltos/lib/clusterproxy"
 	"github.com/projectsveltos/libsveltos/lib/crd"
@@ -108,6 +109,10 @@ var (
 	luaCallStackSize             int
 	luaRegistrySize              int
 	helmChartUpdateCheckInterval time.Duration
+	otelEndpoint                 string
+	otelInsecure                 bool
+	otelSampleRatio              float64
+	otelServiceName              string
 )
 
 const (
@@ -116,6 +121,7 @@ const (
 	defaulReportMode    = int(controllers.CollectFromManagementCluster)
 	mebibytes_bytes     = 1 << 20
 	gibibytes_per_bytes = 1 << 30
+	otelShutdownTimeout = 5 * time.Second
 )
 
 // The init container never uses a lower rate towards the management cluster API server than this.
@@ -151,6 +157,25 @@ func Run() {
 	clusterproxy.SetRestConfigLimits(managedClusterQPS, managedClusterBurst)
 
 	ctx := ctrl.SetupSignalHandler()
+
+	shutdownOtel, err := sveltosotel.Init(ctx, sveltosotel.Config{
+		ServiceName:    otelServiceName,
+		ServiceVersion: version,
+		OTLPEndpoint:   otelEndpoint,
+		OTLPInsecure:   otelInsecure,
+		SampleRatio:    otelSampleRatio,
+	})
+	if err != nil {
+		setupLog.Error(err, "unable to initialize OpenTelemetry")
+		os.Exit(1)
+	}
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), otelShutdownTimeout)
+		defer cancel()
+		if err := shutdownOtel(shutdownCtx); err != nil {
+			setupLog.Error(err, "failed shutting down OpenTelemetry")
+		}
+	}()
 
 	setControllersConfiguration(sveltosNamespace)
 
@@ -386,6 +411,15 @@ func initFlags(fs *pflag.FlagSet) {
 	fs.IntVar(&luaCallStackSize, "lua-call-stack-size", lua.CallStackSize, "Call stack size. This defaults to lua.CallStackSize")
 
 	fs.IntVar(&luaRegistrySize, "lua-registry-size", lua.RegistrySize, "Call stack size. This defaults to lua.RegistrySize")
+
+	fs.StringVar(&otelEndpoint, "otel-endpoint", "",
+		"OTLP gRPC endpoint for OpenTelemetry traces (e.g. localhost:4317). Disabled when empty.")
+	fs.BoolVar(&otelInsecure, "otel-insecure", false,
+		"Use insecure (non-TLS) gRPC connection for OTLP trace export (defaults to false).")
+	fs.Float64Var(&otelSampleRatio, "otel-sample-ratio", 1.0,
+		"OpenTelemetry trace sampling ratio in (0, 1].")
+	fs.StringVar(&otelServiceName, "otel-service-name", "sveltos-addon-controller",
+		"OpenTelemetry service.name resource attribute.")
 }
 
 func setupIndexes(ctx context.Context, mgr ctrl.Manager) {
@@ -584,7 +618,10 @@ func getClusterProfileReconciler(mgr manager.Manager) *controllers.ClusterProfil
 }
 
 func getClusterSummaryReconciler(ctx context.Context, mgr manager.Manager) *controllers.ClusterSummaryReconciler {
-	d := deployer.GetClient(ctx, ctrl.Log.WithName("deployer"), mgr.GetClient(), workers)
+	var d deployer.DeployerInterface = deployer.GetClient(ctx, ctrl.Log.WithName("deployer"), mgr.GetClient(), workers)
+	if sveltosotel.Enabled() {
+		d = sveltosotel.WrapDeployer(d)
+	}
 	controllers.RegisterFeatures(d, setupLog)
 
 	return &controllers.ClusterSummaryReconciler{
@@ -899,5 +936,8 @@ func getRestConfig() *rest.Config {
 	restConfig.Burst = restConfigBurst
 	restConfig.UserAgent = remote.DefaultClusterAPIUserAgent("addon-controller")
 	restConfig.WarningHandler = apiwarnings.DefaultHandler(klog.Background().WithName("API Server Warning"))
+	restConfig.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+		return sveltosotel.WrapTransport("management", rt)
+	})
 	return restConfig
 }

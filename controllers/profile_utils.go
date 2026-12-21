@@ -574,21 +574,36 @@ func updateClusterSummary(ctx context.Context, c client.Client, profileScope *sc
 		return clusterSummary, err
 	}
 
-	annotations := getClusterSummaryAnnotations(profileScope.Profile.GetAnnotations(), clusterSummary.Annotations)
-
-	if reflect.DeepEqual(profileScope.GetSpec(), clusterSummary.Spec.ClusterProfileSpec) &&
-		reflect.DeepEqual(annotations, clusterSummary.Annotations) &&
-		!tenantLabelsChanged(profileScope.Profile.GetLabels(), clusterSummary.Labels) {
+	if isClusterSummaryUpToDate(profileScope, clusterSummary) {
 		// Nothing has changed
 		return clusterSummary, nil
 	}
 
+	annotations := getClusterSummaryAnnotations(profileScope.Profile.GetAnnotations(), clusterSummary.Annotations)
 	clusterSummary.Annotations = annotations
 	clusterSummary.Spec.ClusterProfileSpec = *profileScope.GetSpec()
 	clusterSummary.Spec.ClusterType = clusterproxy.GetClusterType(cluster)
 	addClusterSummaryLabels(clusterSummary, profileScope, cluster)
 	err := c.Update(ctx, clusterSummary)
 	return clusterSummary, err
+}
+
+// isClusterSummaryUpToDate returns true when updateClusterSummary has nothing to change: the ClusterSummary
+// already holds the spec, the annotations and the tenant identity of the profile.
+// In OneTime mode the spec is never synced, only the tenant identity is.
+func isClusterSummaryUpToDate(profileScope *scope.ProfileScope, clusterSummary *configv1beta1.ClusterSummary) bool {
+	if tenantLabelsChanged(profileScope.Profile.GetLabels(), clusterSummary.Labels) {
+		return false
+	}
+
+	if profileScope.IsOneTimeSync() {
+		return true
+	}
+
+	annotations := getClusterSummaryAnnotations(profileScope.Profile.GetAnnotations(), clusterSummary.Annotations)
+
+	return reflect.DeepEqual(*profileScope.GetSpec(), clusterSummary.Spec.ClusterProfileSpec) &&
+		reflect.DeepEqual(annotations, clusterSummary.Annotations)
 }
 
 // getClusterSummaryAnnotations returns the annotations a ClusterSummary must have given the annotations
@@ -777,6 +792,14 @@ func updateClusterSummaries(ctx context.Context, c client.Client, profileScope *
 			continue
 		}
 
+		// Cluster already runs this version of the profile: it is updated, it needs neither a slot nor to wait for one
+		if outcome == updateUpToDate {
+			updatedClusters.Insert(cluster)
+			profileScope.GetStatus().UpdatedClusters.Clusters =
+				append(profileScope.GetStatus().UpdatedClusters.Clusters, *cluster)
+			continue
+		}
+
 		// Cluster is paused: its ClusterSummary is updated once all other clusters are done
 		if outcome == updateDeferred {
 			pausedClusters = append(pausedClusters, *cluster)
@@ -831,6 +854,11 @@ const (
 	// cluster changes.
 	updateIgnored
 
+	// updateUpToDate: the ClusterSummary of the cluster already holds this version of the profile and is
+	// provisioned. Nothing is done for the cluster and it does not take one of the maxUpdate slots: without
+	// this, once the rollout is over (lists are reset) every cluster would go through the slots again.
+	updateUpToDate
+
 	// updateDeferred: nothing was done for the cluster yet because it is paused and maxUpdate is set.
 	// The cluster is not counted as being updated. Its ClusterSummary is updated once all the clusters
 	// that are not paused have been updated and are provisioned.
@@ -856,6 +884,15 @@ func updateClusterSummaryInstanceForCluster(ctx context.Context, c client.Client
 	maxUpdate := getMaxUpdate(profileScope)
 
 	if maxUpdate != 0 {
+		upToDate, err := isClusterUpdated(ctx, c, cluster, profileScope)
+		if err != nil {
+			return updateDone, err
+		}
+		if upToDate {
+			profileScope.ClearFailedClusters(cluster)
+			return updateUpToDate, nil
+		}
+
 		// maxUpdate is set. A paused cluster is not programmed, so it must not take one of the maxUpdate slots.
 		// Defer it and try to pick any non paused cluster
 		isClusterPaused, err := clusterproxy.IsClusterPaused(ctx, c, cluster.Namespace,
@@ -882,6 +919,27 @@ func updateClusterSummaryInstanceForCluster(ctx context.Context, c client.Client
 	// continuous).
 	// ClusterSummary won't program cluster in paused state.
 	return updateDone, syncClusterSummary(ctx, c, profileScope, cluster, logger)
+}
+
+// isClusterUpdated returns true when the ClusterSummary of the cluster already holds the current version of
+// the profile and is provisioned: there is nothing to roll out to the cluster.
+func isClusterUpdated(ctx context.Context, c client.Client, cluster *corev1.ObjectReference,
+	profileScope *scope.ProfileScope) (bool, error) {
+
+	clusterSummary, err := clusterops.GetClusterSummary(ctx, c, profileScope.GetKind(), profileScope.Name(),
+		cluster.Namespace, cluster.Name, clusterproxy.GetClusterType(cluster))
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+
+	if !clusterSummary.DeletionTimestamp.IsZero() {
+		return false, nil
+	}
+
+	return isClusterSummaryUpToDate(profileScope, clusterSummary) && isCluterSummaryProvisioned(clusterSummary), nil
 }
 
 // syncClusterSummary creates or updates the ClusterSummary for the cluster, and tracks whether it failed

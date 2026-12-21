@@ -2137,6 +2137,121 @@ var _ = Describe("Profile: Reconciler", func() {
 		Expect(len(clusterSummaries.Items)).To(Equal(2))
 	})
 
+	// maxUpdateRolloutSetup returns a client with three ready SveltosClusters, a profile with a Helm chart and
+	// maxUpdate set to 1, and the references of the clusters
+	maxUpdateRolloutSetup := func() (client.Client, *scope.ProfileScope, []corev1.ObjectReference) {
+		clusterProfile.Spec.MaxUpdate = &intstr.IntOrString{Type: intstr.Int, IntVal: 1}
+		clusterProfile.Spec.HelmCharts = []configv1beta1.HelmChart{
+			{RepositoryURL: randomString(), ChartName: randomString(), ChartVersion: randomString(),
+				ReleaseName: randomString(), ReleaseNamespace: randomString()},
+		}
+
+		initObjects := []client.Object{clusterProfile}
+		clusterRefs := make([]corev1.ObjectReference, 0, 3)
+		for i := 0; i < 3; i++ {
+			sveltosCluster := &libsveltosv1beta1.SveltosCluster{
+				ObjectMeta: metav1.ObjectMeta{Namespace: randomString(), Name: randomString()},
+				Status:     libsveltosv1beta1.SveltosClusterStatus{Ready: true},
+			}
+			initObjects = append(initObjects, sveltosCluster)
+			clusterRefs = append(clusterRefs, corev1.ObjectReference{
+				Namespace:  sveltosCluster.Namespace,
+				Name:       sveltosCluster.Name,
+				Kind:       libsveltosv1beta1.SveltosClusterKind,
+				APIVersion: libsveltosv1beta1.GroupVersion.String(),
+			})
+		}
+		clusterProfile.Status.MatchingClusterRefs = clusterRefs
+
+		c := fake.NewClientBuilder().WithScheme(scheme).
+			WithStatusSubresource(append(initObjects, &configv1beta1.ClusterSummary{})...).
+			WithObjects(initObjects...).Build()
+
+		clusterProfileScope, err := scope.NewProfileScope(scope.ProfileScopeParams{
+			Client:         c,
+			Logger:         logger,
+			Profile:        clusterProfile,
+			ControllerName: testControllerNameProfile,
+		})
+		Expect(err).To(BeNil())
+
+		return c, clusterProfileScope, clusterRefs
+	}
+
+	// markProvisioned marks the Helm feature of the ClusterSummary of each cluster as provisioned
+	markProvisioned := func(c client.Client, clusterRefs ...corev1.ObjectReference) {
+		for i := range clusterRefs {
+			clusterSummary, err := clusterops.GetClusterSummary(context.TODO(), c, configv1beta1.ClusterProfileKind,
+				clusterProfile.Name, clusterRefs[i].Namespace, clusterRefs[i].Name, libsveltosv1beta1.ClusterTypeSveltos)
+			Expect(err).To(BeNil())
+			clusterSummary.Status.FeatureSummaries = []configv1beta1.FeatureSummary{
+				{FeatureID: libsveltosv1beta1.FeatureHelm, Status: libsveltosv1beta1.FeatureStatusProvisioned},
+			}
+			Expect(c.Status().Update(context.TODO(), clusterSummary)).To(Succeed())
+		}
+	}
+
+	It("updateClusterSummaries does not roll out again to clusters already updated once the rollout is over", func() {
+		c, clusterProfileScope, clusterRefs := maxUpdateRolloutSetup()
+
+		rollOut := func() {
+			By("Rolling out one cluster at a time. Each cluster is provisioned before the next one starts")
+			lastCluster := len(clusterRefs) - 1
+			for i := range clusterRefs {
+				if i < lastCluster {
+					// The clusters after this one wait for the slot
+					Expect(controllers.UpdateClusterSummaries(context.TODO(), c, clusterProfileScope)).ToNot(Succeed())
+					Expect(clusterProfile.Status.UpdatingClusters.Clusters).To(HaveLen(1))
+					Expect(clusterProfile.Status.UpdatingClusters.Clusters[0].Name).To(Equal(clusterRefs[i].Name))
+				} else {
+					// Last cluster takes the slot: every ClusterSummary is updated, lists are reset
+					Expect(controllers.UpdateClusterSummaries(context.TODO(), c, clusterProfileScope)).To(Succeed())
+				}
+				markProvisioned(c, clusterRefs[i])
+			}
+			Expect(clusterProfile.Status.UpdatedClusters.Clusters).To(BeEmpty())
+			Expect(clusterProfile.Status.UpdatingClusters.Clusters).To(BeEmpty())
+		}
+		rollOut()
+
+		By("Reconciling the profile again: every cluster already runs it, no cluster goes through a slot again")
+		Expect(controllers.UpdateClusterSummaries(context.TODO(), c, clusterProfileScope)).To(Succeed())
+		Expect(clusterProfile.Status.UpdatedClusters.Clusters).To(BeEmpty())
+		Expect(clusterProfile.Status.UpdatingClusters.Clusters).To(BeEmpty())
+	})
+
+	It("updateClusterSummaries does not give a maxUpdate slot to a cluster already updated", func() {
+		c, clusterProfileScope, clusterRefs := maxUpdateRolloutSetup()
+
+		By("Rolling out the current version of the profile to every cluster")
+		for i := range clusterRefs {
+			// Clusters after this one wait for the slot, except for the last one
+			err := controllers.UpdateClusterSummaries(context.TODO(), c, clusterProfileScope)
+			if i < len(clusterRefs)-1 {
+				Expect(err).ToNot(Succeed())
+			} else {
+				Expect(err).To(Succeed())
+			}
+			markProvisioned(c, clusterRefs[i])
+		}
+
+		By("Changing the profile. The first cluster is already updated and provisioned")
+		clusterProfile.Spec.HelmCharts[0].ChartVersion = randomString()
+		clusterSummary, err := clusterops.GetClusterSummary(context.TODO(), c, configv1beta1.ClusterProfileKind,
+			clusterProfile.Name, clusterRefs[0].Namespace, clusterRefs[0].Name, libsveltosv1beta1.ClusterTypeSveltos)
+		Expect(err).To(BeNil())
+		clusterSummary.Spec.ClusterProfileSpec = clusterProfile.Spec
+		Expect(c.Update(context.TODO(), clusterSummary)).To(Succeed())
+
+		// Second cluster takes the only slot, third cluster waits. First cluster needs nothing
+		Expect(controllers.UpdateClusterSummaries(context.TODO(), c, clusterProfileScope)).ToNot(Succeed())
+
+		Expect(clusterProfile.Status.UpdatedClusters.Clusters).To(HaveLen(1))
+		Expect(clusterProfile.Status.UpdatedClusters.Clusters[0].Name).To(Equal(clusterRefs[0].Name))
+		Expect(clusterProfile.Status.UpdatingClusters.Clusters).To(HaveLen(1))
+		Expect(clusterProfile.Status.UpdatingClusters.Clusters[0].Name).To(Equal(clusterRefs[1].Name))
+	})
+
 	It("reviseUpdatingClusterList drops cluster whose ClusterSummary was deleted out of band", func() {
 		currentHash := []byte(randomString())
 

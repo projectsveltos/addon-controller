@@ -18,6 +18,7 @@ package otel
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -40,7 +41,7 @@ import (
 const (
 	tracerName             = "github.com/projectsveltos/addon-controller"
 	maxErrorMessageLen     = 256
-	otlpDialTimeout        = 5 * time.Second
+	otlpExporterTimeout    = 5 * time.Second
 	otelBatchTimeout       = 500 * time.Millisecond
 	otelExportTimeout      = 5 * time.Second
 	otelMaxExportBatchSize = 2048
@@ -128,12 +129,38 @@ func sanitizeURLPath(p string) string {
 	return p[:idx+len(seg)] + ":redacted"
 }
 
+// WaitingError is returned when a request was accepted (or is still running) and the caller
+// must come back later. It is part of normal operation, not a failure, so EndSpan does not
+// mark the span as an error. The message is kept as is, so logs and callers see no difference.
+type WaitingError struct {
+	msg string
+}
+
+// NewWaitingError returns a WaitingError with a formatted message.
+func NewWaitingError(format string, args ...any) error {
+	return &WaitingError{msg: fmt.Sprintf(format, args...)}
+}
+
+func (e *WaitingError) Error() string {
+	return e.msg
+}
+
+// IsWaiting reports whether err is, or wraps, a WaitingError.
+func IsWaiting(err error) bool {
+	var w *WaitingError
+	return errors.As(err, &w)
+}
+
 // EndSpan records any error on span (sanitized/truncated) and ends it.
+// A WaitingError is not a failure: the span status stays unset and the span is tagged
+// sveltos.waiting instead.
 func EndSpan(span trace.Span, err error) {
 	if !tracingEnabled.Load() || span == nil {
 		return
 	}
-	if err != nil {
+	if IsWaiting(err) {
+		span.SetAttributes(attribute.Bool("sveltos.waiting", true))
+	} else if err != nil {
 		msg := sanitizeErrorMessage(err)
 		span.SetStatus(codes.Error, msg)
 		span.SetAttributes(attribute.String("error.message", msg))
@@ -142,7 +169,11 @@ func EndSpan(span trace.Span, err error) {
 }
 
 // Init initializes the global OpenTelemetry TracerProvider.
-// If OTLPEndpoint is empty, tracing remains disabled (zero overhead).
+// If OTLPEndpoint is empty, tracing remains disabled (negligible overhead).
+//
+// When enabled, this sets the global TracerProvider and TextMapPropagator. Any other
+// OpenTelemetry-instrumented library in the binary (for example otelhttp used by Helm or
+// registry clients) then emits spans too, and may add traceparent headers to its outbound requests.
 func Init(ctx context.Context, cfg Config) (func(context.Context) error, error) {
 	if cfg.OTLPEndpoint == "" {
 		tracingEnabled.Store(false)
@@ -168,7 +199,7 @@ func Init(ctx context.Context, cfg Config) (func(context.Context) error, error) 
 	}
 
 	grpcOpts := []otlptracegrpc.Option{
-		otlptracegrpc.WithTimeout(otlpDialTimeout),
+		otlptracegrpc.WithTimeout(otlpExporterTimeout),
 		otlptracegrpc.WithCompressor("gzip"),
 	}
 	lowerEndpoint := strings.ToLower(cfg.OTLPEndpoint)
@@ -216,7 +247,10 @@ func Init(ctx context.Context, cfg Config) (func(context.Context) error, error) 
 }
 
 // WrapTransport wraps an http.RoundTripper to emit lightweight OpenTelemetry spans
-// for Kubernetes API calls (tagging discovery requests and HTTP status codes/conflicts).
+// for Kubernetes API calls (tagging discovery requests and the HTTP status code).
+// A span is marked as an error only for transport errors, 5xx and 429. 4xx such as 404 and
+// 409 are normal for the addon-controller and are only visible in http.status_code.
+// A span ends when the response headers arrive, so reading a large body is not in its duration.
 // Avoids double-wrapping if rt is already a k8sTracingTransport.
 func WrapTransport(clusterRole string, rt http.RoundTripper) http.RoundTripper {
 	if rt == nil {
@@ -264,6 +298,20 @@ func (t *k8sTracingTransport) CloseIdleConnections() {
 	}
 }
 
+// isDiscoveryRequest returns true for the API discovery endpoints: /api, /apis, /version,
+// /api/<version> and /apis/<group>/<version>.
+func isDiscoveryRequest(method, path string) bool {
+	if path == "/api" || path == "/apis" || path == "/version" {
+		return true
+	}
+	if method != http.MethodGet {
+		return false
+	}
+	slashes := strings.Count(path, "/")
+	return (slashes == 2 && strings.HasPrefix(path, "/api/")) ||
+		(slashes == 3 && strings.HasPrefix(path, "/apis/"))
+}
+
 func (t *k8sTracingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if !tracingEnabled.Load() {
 		return t.base.RoundTrip(req)
@@ -274,9 +322,7 @@ func (t *k8sTracingTransport) RoundTrip(req *http.Request) (*http.Response, erro
 		return t.base.RoundTrip(req)
 	}
 
-	isDiscovery := path == "/api" || path == "/apis" || path == "/version" ||
-		(req.Method == http.MethodGet && (strings.Count(path, "/") == 2 && strings.HasPrefix(path, "/api/") ||
-			strings.Count(path, "/") == 3 && strings.HasPrefix(path, "/apis/")))
+	isDiscovery := isDiscoveryRequest(req.Method, path)
 
 	spanName := "k8s.api"
 	if isDiscovery {

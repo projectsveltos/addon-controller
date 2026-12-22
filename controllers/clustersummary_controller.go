@@ -28,6 +28,7 @@ import (
 
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	"github.com/go-logr/logr"
+	"go.opentelemetry.io/otel/attribute"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -49,8 +50,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
-
-	"go.opentelemetry.io/otel/attribute"
 
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
 	"github.com/projectsveltos/addon-controller/controllers/chartmanager"
@@ -2407,7 +2406,7 @@ func (r *ClusterSummaryReconciler) handleDeletedCluster(ctx context.Context,
 	// Requests still running would record metrics for the cluster after they are cleared.
 	if r.cancelQueuedOperations(clusterSummaryScope.ClusterSummary) {
 		logger.V(logs.LogDebug).Info("deployer requests still in progress")
-		return errors.New("deployer requests still in progress")
+		return sveltosotel.NewWaitingError("deployer requests still in progress")
 	}
 
 	logger.V(logs.LogDebug).Info("remove drift-detection-manager resources from management cluster")

@@ -24,12 +24,11 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"go.opentelemetry.io/otel/attribute"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-
-	"go.opentelemetry.io/otel/attribute"
 
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
 	"github.com/projectsveltos/addon-controller/controllers/chartmanager"
@@ -105,7 +104,7 @@ func (r *ClusterSummaryReconciler) deployFeature(ctx context.Context, clusterSum
 		string(f.id), clusterSummary.Spec.ClusterType, true) {
 
 		logger.V(logs.LogDebug).Info("cleanup is in progress")
-		return fmt.Errorf("cleanup of %s still in progress. Wait before redeploying", string(f.id))
+		return sveltosotel.NewWaitingError("cleanup of %s still in progress. Wait before redeploying", string(f.id))
 	}
 
 	// Get hash of current configuration (at this very precise moment)
@@ -218,7 +217,7 @@ func (r *ClusterSummaryReconciler) proceedDeployingFeature(ctx context.Context, 
 			}
 		}
 		if *deployerStatus == libsveltosv1beta1.FeatureStatusProvisioning {
-			return fmt.Errorf("feature is still being provisioned")
+			return sveltosotel.NewWaitingError("feature is still being provisioned")
 		}
 	} else {
 		if isPullMode && pullmode.IsBeingProvisioned(ctx, r.Client, clusterSummary.Spec.ClusterNamespace,
@@ -248,7 +247,7 @@ func (r *ClusterSummaryReconciler) proceedDeployingFeature(ctx context.Context, 
 		return err
 	}
 
-	return fmt.Errorf("request is queued")
+	return sveltosotel.NewWaitingError("request is queued")
 }
 
 func (r *ClusterSummaryReconciler) handleDeployerError(deployerError error, clusterSummaryScope *scope.ClusterSummaryScope,
@@ -494,7 +493,7 @@ func (r *ClusterSummaryReconciler) undeployFeature(ctx context.Context, clusterS
 		string(f.id), clusterSummary.Spec.ClusterType, false) {
 
 		logger.V(logs.LogDebug).Info("provisioning is in progress")
-		return fmt.Errorf("deploying %s still in progress. Wait before cleanup", string(f.id))
+		return sveltosotel.NewWaitingError("deploying %s still in progress. Wait before cleanup", string(f.id))
 	}
 
 	if r.isFeatureRemoved(clusterSummaryScope, f.id) {
@@ -615,7 +614,7 @@ func (r *ClusterSummaryReconciler) processUndeployResult(ctx context.Context, cl
 		return err
 	}
 
-	return fmt.Errorf("cleanup request is queued")
+	return sveltosotel.NewWaitingError("cleanup request is queued")
 }
 
 // markUndeployFailureRetriable sets the feature status back to Removing (undeploy will be retried)
@@ -727,7 +726,7 @@ func (r *ClusterSummaryReconciler) processUndeployResultInPullMode(ctx context.C
 		return err
 	}
 
-	return fmt.Errorf("cleanup request is queued")
+	return sveltosotel.NewWaitingError("cleanup request is queued")
 }
 
 func genericUndeploy(ctx context.Context, c client.Client,

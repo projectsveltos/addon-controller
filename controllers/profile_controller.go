@@ -40,7 +40,6 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/pkg/errors"
-
 	"go.opentelemetry.io/otel/attribute"
 
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"

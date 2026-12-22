@@ -77,15 +77,7 @@ func (d *InstrumentedDeployer) Deploy(
 	}
 
 	key := deployer.GetKey(clusterNamespace, clusterName, applicant, featureID, clusterType, cleanup)
-	parentSC := trace.SpanFromContext(ctx).SpanContext()
-	now := time.Now()
-
-	d.mu.Lock()
-	d.states[key] = &deployerTraceState{
-		parentSpanCtx: parentSC,
-		enqueuedAt:    now,
-	}
-	d.mu.Unlock()
+	state, created := d.recordEnqueue(key, trace.SpanFromContext(ctx).SpanContext())
 
 	wrappedHandler := func(
 		workerCtx context.Context, c client.Client,
@@ -94,15 +86,8 @@ func (d *InstrumentedDeployer) Deploy(
 	) error {
 
 		pickupTime := time.Now()
-		d.mu.Lock()
-		st := d.states[key]
-		var enqueuedAt time.Time
-		var pSC trace.SpanContext
-		if st != nil {
-			enqueuedAt = st.enqueuedAt
-			pSC = st.parentSpanCtx
-		}
-		d.mu.Unlock()
+		enqueuedAt := state.enqueuedAt
+		pSC := state.parentSpanCtx
 
 		spanParentCtx := workerCtx
 		if pSC.IsValid() {
@@ -139,17 +124,51 @@ func (d *InstrumentedDeployer) Deploy(
 		}
 		execSpan.End(trace.WithTimestamp(finishTime))
 
+		// Mark the entry this run belongs to, which may no longer be the one in the map.
 		d.mu.Lock()
-		if cur := d.states[key]; cur != nil {
-			cur.finishedAt = finishTime
-			cur.hasFinished = true
-		}
+		state.finishedAt = finishTime
+		state.hasFinished = true
 		d.mu.Unlock()
 
 		return err
 	}
 
-	return d.inner.Deploy(ctx, clusterNamespace, clusterName, applicant, featureID, clusterType, cleanup, wrappedHandler, m, o)
+	err := d.inner.Deploy(ctx, clusterNamespace, clusterName, applicant, featureID, clusterType, cleanup, wrappedHandler, m, o)
+	if err != nil && created {
+		// The request was rejected (for example featureID not registered): nothing will run
+		// or call GetResult for this entry.
+		d.removeState(key, state)
+	}
+	return err
+}
+
+// recordEnqueue returns the trace state for key. The inner deployer does not queue a second job when
+// the key is already dirty, queued or in progress: it only replaces the handler. So an existing
+// entry whose run has not finished is kept, and queue_wait keeps measuring from the first enqueue.
+// created is true when a new entry was added.
+func (d *InstrumentedDeployer) recordEnqueue(key string, parentSC trace.SpanContext) (state *deployerTraceState, created bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if cur, ok := d.states[key]; ok && !cur.hasFinished {
+		return cur, false
+	}
+	state = &deployerTraceState{
+		parentSpanCtx: parentSC,
+		enqueuedAt:    time.Now(),
+	}
+	d.states[key] = state
+	return state, true
+}
+
+// removeState deletes the entry for key only if it is still state.
+func (d *InstrumentedDeployer) removeState(key string, state *deployerTraceState) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if d.states[key] == state {
+		delete(d.states, key)
+	}
 }
 
 func (d *InstrumentedDeployer) IsInProgress(

@@ -425,11 +425,13 @@ func initFlags(fs *pflag.FlagSet) {
 
 func initOtelFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&otelEndpoint, "otel-endpoint", "",
-		"OTLP gRPC endpoint for OpenTelemetry traces (e.g. localhost:4317). Disabled when empty.")
+		"OTLP gRPC endpoint for OpenTelemetry traces (e.g. localhost:4317). Disabled when empty. "+
+			"A custom CA and authentication headers are set with the standard OTEL_EXPORTER_OTLP_* environment variables.")
 	fs.BoolVar(&otelInsecure, "otel-insecure", false,
 		"Use insecure (non-TLS) gRPC connection for OTLP trace export (defaults to false).")
 	fs.Float64Var(&otelSampleRatio, "otel-sample-ratio", 1.0,
-		"OpenTelemetry trace sampling ratio in (0, 1].")
+		"OpenTelemetry trace sampling ratio in (0, 1]. With 1.0 every Kubernetes API call becomes a span, "+
+			"and spans are dropped when the exporter queue is full. Lower it on large fleets.")
 	fs.StringVar(&otelServiceName, "otel-service-name", "sveltos-addon-controller",
 		"OpenTelemetry service.name resource attribute.")
 }

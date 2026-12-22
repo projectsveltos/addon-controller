@@ -28,11 +28,13 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
 	"github.com/projectsveltos/addon-controller/controllers/chartmanager"
 	"github.com/projectsveltos/addon-controller/lib/clusterops"
+	"github.com/projectsveltos/addon-controller/pkg/fastdeployer"
 	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	"github.com/projectsveltos/addon-controller/pkg/scope"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
@@ -48,6 +50,44 @@ const (
 	driftDetectionInMgtmCluster = "driftDetectionInMgtmCluster"
 	configurationHash           = "configurationHash"
 )
+
+// asyncPendingError marks normal asynchronous deployer states (queued / in-progress)
+// so ClusterSummaryReconciler does not apply failure backoff or cooldown lockouts while
+// waiting for FastDeployer's completion callback. It wraps sveltosotel.WaitingError so
+// OpenTelemetry spans still treat it as waiting rather than an error.
+type asyncPendingError struct {
+	err error
+}
+
+func (e *asyncPendingError) Error() string { return e.err.Error() }
+
+func (e *asyncPendingError) Unwrap() error { return e.err }
+
+func newAsyncPendingError(format string, args ...any) error {
+	return &asyncPendingError{err: sveltosotel.NewWaitingError(format, args...)}
+}
+
+// isAsyncPendingError returns true iff err is non-nil and every underlying error
+// (including joined errors) is an asyncPendingError.
+func isAsyncPendingError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if u, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := u.Unwrap()
+		if len(errs) == 0 {
+			return false
+		}
+		for _, sub := range errs {
+			if !isAsyncPendingError(sub) {
+				return false
+			}
+		}
+		return true
+	}
+	var ap *asyncPendingError
+	return errors.As(err, &ap)
+}
 
 func startDriftDetectionInMgmtCluster(o deployer.Options) bool {
 	if o.HandlerOptions == nil {
@@ -126,6 +166,10 @@ func (r *ClusterSummaryReconciler) deployFeature(ctx context.Context, clusterSum
 		logger.V(logs.LogDebug).Info(fmt.Sprintf("configuration has changed. Current %x. Previous %x",
 			currentHash, storedHash))
 		clusterSummaryScope.ResetConsecutiveFailures(f.id)
+		r.clearDeployerFailureBackoff(types.NamespacedName{
+			Namespace: clusterSummary.Namespace,
+			Name:      clusterSummary.Name,
+		})
 	}
 
 	isPullMode, err := clusterproxy.IsClusterInPullMode(ctx, r.Client, clusterSummary.Spec.ClusterNamespace,
@@ -217,13 +261,10 @@ func (r *ClusterSummaryReconciler) proceedDeployingFeature(ctx context.Context, 
 			}
 		}
 		if *deployerStatus == libsveltosv1beta1.FeatureStatusProvisioning {
-			return sveltosotel.NewWaitingError("feature is still being provisioned")
+			return pendingFeatureError(isPullMode, "feature is still being provisioned")
 		}
 	} else {
-		if isPullMode && pullmode.IsBeingProvisioned(ctx, r.Client, clusterSummary.Spec.ClusterNamespace,
-			clusterSummary.Spec.ClusterName, configv1beta1.ClusterSummaryKind, clusterSummary.Name, string(f.id),
-			logger) {
-
+		if isPullMode && r.shouldCheckPullModeStatus(ctx, clusterSummary, f.id, isConfigSame, logger) {
 			return r.proceedDeployingFeatureInPullMode(ctx, clusterSummaryScope, f, isConfigSame, currentHash, logger)
 		}
 		logger.V(logs.LogDebug).Info("no result is available. mark status as provisioning")
@@ -234,11 +275,7 @@ func (r *ClusterSummaryReconciler) proceedDeployingFeature(ctx context.Context, 
 
 	// Getting here means either feature failed to be deployed or configuration has changed.
 	// Feature must be (re)deployed.
-	options := deployer.Options{HandlerOptions: make(map[string]any)}
-	if getAgentInMgmtCluster() {
-		options.HandlerOptions[driftDetectionInMgtmCluster] = annotationValueOk
-	}
-	options.HandlerOptions[configurationHash] = currentHash
+	options := buildFeatureDeployOptions(clusterSummaryScope, currentHash, annotationValueOk, isPullMode)
 	logger.V(logs.LogDebug).Info("queueing request to deploy")
 	if err := r.Deployer.Deploy(ctx, clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
 		clusterSummary.Name, string(f.id), clusterSummary.Spec.ClusterType, false,
@@ -247,7 +284,31 @@ func (r *ClusterSummaryReconciler) proceedDeployingFeature(ctx context.Context, 
 		return err
 	}
 
-	return sveltosotel.NewWaitingError("request is queued")
+	return pendingFeatureError(isPullMode, "request is queued")
+}
+
+func pendingFeatureError(isPullMode bool, format string, args ...any) error {
+	if isPullMode {
+		return sveltosotel.NewWaitingError(format, args...)
+	}
+	return newAsyncPendingError(format, args...)
+}
+
+func buildFeatureDeployOptions(clusterSummaryScope *scope.ClusterSummaryScope,
+	currentHash []byte, driftVal string, isPullMode bool) deployer.Options {
+
+	options := deployer.Options{HandlerOptions: make(map[string]any)}
+	if getAgentInMgmtCluster() {
+		options.HandlerOptions[driftDetectionInMgtmCluster] = driftVal
+	}
+	options.HandlerOptions[configurationHash] = currentHash
+	if clusterSummaryScope.IsContinuousWithDriftDetection() || clusterSummaryScope.IsDryRunSync() {
+		options.HandlerOptions[fastdeployer.ForceRedeployOption] = true
+	}
+	if isPullMode {
+		options.HandlerOptions[fastdeployer.SkipOnCompleteOption] = true
+	}
+	return options
 }
 
 func (r *ClusterSummaryReconciler) handleDeployerError(deployerError error, clusterSummaryScope *scope.ClusterSummaryScope,
@@ -300,6 +361,13 @@ func (r *ClusterSummaryReconciler) handleDeployerError(deployerError error, clus
 	if r.maxNumberOfConsecutiveFailureReached(clusterSummaryScope, f, logger) {
 		r.markMaxConsecutiveFailuresReached(clusterSummaryScope, f, currentHash, logger)
 		return true, nil
+	}
+
+	if clusterSummary.Spec.ClusterProfileSpec.MaxConsecutiveFailures != nil {
+		// Preserve normal/exponential requeue pacing instead of immediately re-queuing
+		// in the same reconcile so transient outages do not exhaust MaxConsecutiveFailures
+		// in seconds.
+		return true, deployerError
 	}
 
 	return false, deployerError
@@ -364,7 +432,7 @@ func (r *ClusterSummaryReconciler) proceedDeployingFeatureInPullMode(ctx context
 	var isProcessingMismatch bool
 
 	if isConfigSame {
-		pullmodeHash, err := pullmode.GetRequestorHash(ctx, getManagementClusterClient(),
+		pullmodeHash, err := pullmode.GetRequestorHash(ctx, r.pullModeClient(),
 			clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
 			configv1beta1.ClusterSummaryKind, clusterSummary.Name, string(f.id), logger)
 		if err != nil {
@@ -433,11 +501,7 @@ func (r *ClusterSummaryReconciler) proceedDeployingFeatureInPullMode(ctx context
 
 	// Getting here means either agent failed to deploy feature or configuration has changed.
 	// Either way, feature must be (re)deployed. Queue so new configuration for agent is prepared.
-	options := deployer.Options{HandlerOptions: make(map[string]any)}
-	if getAgentInMgmtCluster() {
-		options.HandlerOptions[driftDetectionInMgtmCluster] = "management"
-	}
-	options.HandlerOptions[configurationHash] = currentHash
+	options := buildFeatureDeployOptions(clusterSummaryScope, currentHash, "management", true)
 
 	logger.V(logs.LogDebug).Info("queueing request to deploy")
 	if err := r.Deployer.Deploy(ctx, clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
@@ -493,12 +557,24 @@ func (r *ClusterSummaryReconciler) undeployFeature(ctx context.Context, clusterS
 		string(f.id), clusterSummary.Spec.ClusterType, false) {
 
 		logger.V(logs.LogDebug).Info("provisioning is in progress")
-		return sveltosotel.NewWaitingError("deploying %s still in progress. Wait before cleanup", string(f.id))
+		return newAsyncPendingError("deploying %s still in progress. Wait before cleanup", string(f.id))
 	}
 
 	if r.isFeatureRemoved(clusterSummaryScope, f.id) {
 		logger.V(logs.LogDebug).Info("feature is removed")
 		// feature is removed. Nothing to do.
+		return nil
+	}
+
+	// Fast path: if this feature was never configured in the spec and has no recorded
+	// FeatureSummary or DeployedGroupVersionKind (and not DryRun), there is nothing to
+	// undeploy on either the managed or management cluster. Skip queuing a worker job.
+	if !clusterSummaryScope.IsDryRunSync() &&
+		getFeatureSummaryForFeatureID(clusterSummary, f.id) == nil &&
+		getFeatureDeploymentInfoForFeatureID(clusterSummary, f.id) == nil &&
+		!hasFeatureSpecConfigured(clusterSummary, f.id) {
+
+		logger.V(logs.LogDebug).Info("feature was never deployed, skipping undeploy")
 		return nil
 	}
 
@@ -538,7 +614,7 @@ func (r *ClusterSummaryReconciler) processUndeployResult(ctx context.Context, cl
 			s := libsveltosv1beta1.FeatureStatusRemoving
 			status = &s
 			r.updateFeatureStatus(clusterSummaryScope, f.id, status, nil, result.Err, logger)
-			return fmt.Errorf("feature is still being removed")
+			return newAsyncPendingError("feature is still being removed")
 		}
 
 		clustercache.GetManager().InvalidateOnAuthError(clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
@@ -614,7 +690,7 @@ func (r *ClusterSummaryReconciler) processUndeployResult(ctx context.Context, cl
 		return err
 	}
 
-	return sveltosotel.NewWaitingError("cleanup request is queued")
+	return newAsyncPendingError("cleanup request is queued")
 }
 
 // markUndeployFailureRetriable sets the feature status back to Removing (undeploy will be retried)
@@ -678,8 +754,8 @@ func (r *ClusterSummaryReconciler) processUndeployResultInPullMode(ctx context.C
 
 	clusterSummary := clusterSummaryScope.ClusterSummary
 
-	agentStatus, err := pullmode.GetRemoveStatus(ctx, r.Client, clusterSummary.Spec.ClusterNamespace,
-		clusterSummary.Spec.ClusterName, clusterSummary.Kind, clusterSummary.Name, string(f.id), logger)
+	agentStatus, err := pullmode.GetRemoveStatus(ctx, r.pullModeClient(), clusterSummary.Spec.ClusterNamespace,
+		clusterSummary.Spec.ClusterName, configv1beta1.ClusterSummaryKind, clusterSummary.Name, string(f.id), logger)
 	if err != nil {
 		if apierrors.IsNotFound(err) && r.isFeatureWaitingForAgentRemoval(clusterSummaryScope, f.id) {
 			// Status is set to FeatureStatusAgentRemoving only once GetRemoveStatus returns the status
@@ -722,7 +798,7 @@ func (r *ClusterSummaryReconciler) processUndeployResultInPullMode(ctx context.C
 	logger.V(logs.LogDebug).Info("queueing request to un-deploy")
 	if err := r.Deployer.Deploy(ctx, clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
 		clusterSummary.Name, string(f.id), clusterSummary.Spec.ClusterType, true, genericUndeploy, programDuration,
-		deployer.Options{}); err != nil {
+		deployer.Options{HandlerOptions: map[string]any{fastdeployer.SkipOnCompleteOption: true}}); err != nil {
 		return err
 	}
 
@@ -773,8 +849,8 @@ func (r *ClusterSummaryReconciler) proceesAgentDeploymentStatus(ctx context.Cont
 
 	clusterSummary := clusterSummaryScope.ClusterSummary
 
-	status, err := pullmode.GetDeploymentStatus(ctx, r.Client, clusterSummary.Spec.ClusterNamespace,
-		clusterSummary.Spec.ClusterName, clusterSummary.Kind, clusterSummary.Name, string(f.id), logger)
+	status, err := pullmode.GetDeploymentStatus(ctx, r.pullModeClient(), clusterSummary.Spec.ClusterNamespace,
+		clusterSummary.Spec.ClusterName, configv1beta1.ClusterSummaryKind, clusterSummary.Name, string(f.id), logger)
 
 	if status != nil {
 		// Some GVK might have been deployed to the management cluster. Always append
@@ -815,7 +891,7 @@ func (r *ClusterSummaryReconciler) proceesAgentDeploymentStatus(ctx context.Cont
 		}
 		if pullmode.IsActionNotSetToDeploy(err) {
 			_ = pullmode.TerminateDeploymentTracking(ctx, r.Client, clusterSummary.Spec.ClusterNamespace,
-				clusterSummary.Spec.ClusterName, clusterSummary.Kind, clusterSummary.Name, string(f.id), logger)
+				clusterSummary.Spec.ClusterName, configv1beta1.ClusterSummaryKind, clusterSummary.Name, string(f.id), logger)
 		} else {
 			errorMsg := err.Error()
 			clusterSummaryScope.SetFailureMessage(f.id, &errorMsg)
@@ -828,6 +904,37 @@ func (r *ClusterSummaryReconciler) proceesAgentDeploymentStatus(ctx context.Cont
 		return nil, false
 	}
 	return status.DeploymentStatus, false
+}
+
+// shouldCheckPullModeStatus reports whether a pull-mode feature with no in-memory
+// deployer result should inspect the agent's ConfigurationGroup status rather than
+// re-staging. Beyond pullmode.IsBeingProvisioned, this covers agent-reported
+// FeatureStatusFailed and ProcessingMismatch after FastDeployer's completion wakeup
+// has already consumed the staging result, so ConsecutiveFailures and
+// MaxConsecutiveFailures are still honored and in-flight generations are not reset.
+func (r *ClusterSummaryReconciler) shouldCheckPullModeStatus(ctx context.Context,
+	clusterSummary *configv1beta1.ClusterSummary, featureID libsveltosv1beta1.FeatureID,
+	isConfigSame bool, logger logr.Logger,
+) bool {
+
+	pmClient := r.pullModeClient()
+	if pullmode.IsBeingProvisioned(ctx, pmClient, clusterSummary.Spec.ClusterNamespace,
+		clusterSummary.Spec.ClusterName, configv1beta1.ClusterSummaryKind, clusterSummary.Name, string(featureID),
+		logger) {
+
+		return true
+	}
+	if !isConfigSame {
+		return false
+	}
+	status, err := pullmode.GetDeploymentStatus(ctx, pmClient, clusterSummary.Spec.ClusterNamespace,
+		clusterSummary.Spec.ClusterName, configv1beta1.ClusterSummaryKind, clusterSummary.Name, string(featureID),
+		logger)
+	if pullmode.IsProcessingMismatch(err) {
+		return true
+	}
+	return err == nil && status != nil && status.DeploymentStatus != nil &&
+		*status.DeploymentStatus == libsveltosv1beta1.FeatureStatusFailed
 }
 
 // isFeatureStatusPresent returns true if feature status is set.
@@ -865,6 +972,20 @@ func (r *ClusterSummaryReconciler) isFeatureFailedWithNonRetriableError(clusterS
 	}
 
 	return false
+}
+
+func hasFeatureSpecConfigured(clusterSummary *configv1beta1.ClusterSummary, featureID libsveltosv1beta1.FeatureID) bool {
+	spec := &clusterSummary.Spec.ClusterProfileSpec
+	switch featureID {
+	case libsveltosv1beta1.FeatureResources:
+		return len(spec.PolicyRefs) > 0
+	case libsveltosv1beta1.FeatureHelm:
+		return len(spec.HelmCharts) > 0 || len(clusterSummary.Status.HelmReleaseSummaries) > 0
+	case libsveltosv1beta1.FeatureKustomize:
+		return len(spec.KustomizationRefs) > 0
+	default:
+		return true
+	}
 }
 
 // isFeatureRemoved returns true if feature is marked as removed (present in FeatureSummaries and status

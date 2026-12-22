@@ -22,6 +22,8 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -39,6 +41,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/client-go/util/workqueue"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/cluster-api/util/annotations"
@@ -47,6 +50,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
@@ -110,8 +114,18 @@ const (
 	clusterPausedMessage = "Cluster is paused"
 	profilePausedMessage = "Owning Profile/ClusterProfile is paused"
 
-	rateLimiterBaseDelay = 1 * time.Second
-	rateLimiterMaxDelay  = 5 * time.Minute
+	rateLimiterBaseDelay    = 25 * time.Millisecond
+	rateLimiterMaxDelay     = 30 * time.Second
+	conflictRequeueAfter    = 50 * time.Millisecond
+	writtenRVTTL            = 10 * time.Second
+	genericEventsBufferSize = 8192
+	maxBackoffShift         = 10
+	rvDecimalBase           = 10
+	rvUint64Bits            = 64
+)
+
+var (
+	deployerFailBackoffBase = 500 * time.Millisecond
 )
 
 // ClusterSummaryReconciler reconciles a ClusterSummary object
@@ -137,6 +151,243 @@ type ClusterSummaryReconciler struct {
 
 	DeletedInstances   map[types.NamespacedName]time.Time
 	NextReconcileTimes map[types.NamespacedName]reconcileCooldown // in-memory cooldown, survives status-patch conflicts
+
+	// GenericEvents allows in-memory wakeups (e.g. from FastDeployer completion callbacks
+	// and dependency resolution) without polling or etcd retrigger writes.
+	GenericEvents chan event.GenericEvent
+
+	// Reverse indexes protected by PolicyMux so updateMaps/cleanMaps run in O(degree)
+	// instead of scanning the entire ReferenceMap/ClusterMap under a global mutex.
+	csToRefs    map[corev1.ObjectReference][]corev1.ObjectReference
+	csToCluster map[corev1.ObjectReference]corev1.ObjectReference
+
+	// Serializes writes to the shared clustersharding ConfigMap and caches verified
+	// (clusterKey -> shardKey) registrations to eliminate 409 conflict storms at scale.
+	shardMu          sync.RWMutex
+	registeredShards map[string]string
+
+	// Tracks the highest ResourceVersion this reconciler wrote for each ClusterSummary
+	// with a short TTL. If a subsequent reconcile reads an older ResourceVersion from
+	// the informer cache within the TTL, we refresh from managementClusterAPIReader to
+	// prevent stale-cache double-deploys while staying safe across etcd restores/resets.
+	rvMu          sync.Mutex
+	lastWrittenRV map[types.NamespacedName]writtenRVRecord
+
+	// Exponential backoff for consecutive deployer job failures so a persistent error
+	// cannot spin in a 0ms retry loop while first failures still recover immediately.
+	failBackoffMu     sync.Mutex
+	failBackoffCounts map[deployerBackoffKey]int
+	failBackoffTimers map[deployerBackoffKey]*time.Timer
+}
+
+type deployerBackoffKey struct {
+	cs          types.NamespacedName
+	clusterName string
+	featureID   string
+	cleanup     bool
+}
+
+type writtenRVRecord struct {
+	rv        uint64
+	expiresAt time.Time
+}
+
+func deployerFailureBackoffDelay(consecutiveFailures int) time.Duration {
+	if consecutiveFailures <= 1 {
+		return 0
+	}
+	shift := consecutiveFailures - 2
+	if shift > maxBackoffShift {
+		shift = maxBackoffShift
+	}
+	d := deployerFailBackoffBase << shift
+	if d > normalRequeueAfter {
+		return normalRequeueAfter
+	}
+	return d
+}
+
+func (r *ClusterSummaryReconciler) clearDeployerFailureBackoff(cs types.NamespacedName) {
+	r.failBackoffMu.Lock()
+	for k := range r.failBackoffCounts {
+		if k.cs == cs {
+			delete(r.failBackoffCounts, k)
+		}
+	}
+	for k, t := range r.failBackoffTimers {
+		if k.cs == cs {
+			t.Stop()
+			delete(r.failBackoffTimers, k)
+		}
+	}
+	r.failBackoffMu.Unlock()
+}
+
+func (r *ClusterSummaryReconciler) clearDeployerFailureBackoffKey(bk deployerBackoffKey) {
+	r.failBackoffMu.Lock()
+	delete(r.failBackoffCounts, bk)
+	if t, ok := r.failBackoffTimers[bk]; ok {
+		t.Stop()
+		delete(r.failBackoffTimers, bk)
+	}
+	r.failBackoffMu.Unlock()
+}
+
+// kubeconfigSecretClusterName extracts the target cluster name from standard CAPI
+// (<cluster>-kubeconfig) or Sveltos (<cluster>-sveltos-kubeconfig) kubeconfig Secret names.
+func kubeconfigSecretClusterName(secretName string) (clusterName string, isKubeconfig bool) {
+	if strings.HasSuffix(secretName, "-sveltos-kubeconfig") {
+		return strings.TrimSuffix(secretName, "-sveltos-kubeconfig"), true
+	}
+	if strings.HasSuffix(secretName, "-kubeconfig") {
+		return strings.TrimSuffix(secretName, "-kubeconfig"), true
+	}
+	return "", false
+}
+
+// wakeClusterSummariesInFailureBackoff cancels active failure backoff timers and
+// resets counts for ClusterSummaries in namespace whose target cluster matches a
+// rotated kubeconfig Secret. Must NOT be called while holding PolicyMux.
+func (r *ClusterSummaryReconciler) wakeClusterSummariesInFailureBackoff(namespace, secretName string) []types.NamespacedName {
+	if namespace == "" {
+		return nil
+	}
+	clusterName, isKubeconfig := kubeconfigSecretClusterName(secretName)
+	if !isKubeconfig || clusterName == "" {
+		return nil
+	}
+	r.failBackoffMu.Lock()
+	if len(r.failBackoffCounts) == 0 && len(r.failBackoffTimers) == 0 {
+		r.failBackoffMu.Unlock()
+		return nil
+	}
+	seen := make(map[types.NamespacedName]struct{})
+	for k := range r.failBackoffCounts {
+		if k.cs.Namespace == namespace && k.clusterName == clusterName {
+			seen[k.cs] = struct{}{}
+			delete(r.failBackoffCounts, k)
+		}
+	}
+	for k, t := range r.failBackoffTimers {
+		if k.cs.Namespace == namespace && k.clusterName == clusterName {
+			seen[k.cs] = struct{}{}
+			t.Stop()
+			delete(r.failBackoffTimers, k)
+		}
+	}
+	r.failBackoffMu.Unlock()
+
+	if len(seen) == 0 {
+		return nil
+	}
+	keys := make([]types.NamespacedName, 0, len(seen))
+	for cs := range seen {
+		r.expireCooldown(cs)
+		r.expireDeletedInstance(cs)
+		keys = append(keys, cs)
+	}
+	return keys
+}
+
+func (r *ClusterSummaryReconciler) enqueueClusterSummaryImmediate(namespace, name string) bool {
+	if r.GenericEvents == nil || name == "" {
+		return false
+	}
+	r.expireCooldown(types.NamespacedName{Namespace: namespace, Name: name})
+	ev := event.GenericEvent{
+		Object: &configv1beta1.ClusterSummary{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: namespace,
+				Name:      name,
+			},
+		},
+	}
+	select {
+	case r.GenericEvents <- ev:
+		return true
+	default:
+		return false
+	}
+}
+
+// EnqueueClusterSummary enqueues a ClusterSummary for immediate reconciliation via the
+// in-memory GenericEvents channel when configured. Returns true if the event was accepted.
+func (r *ClusterSummaryReconciler) EnqueueClusterSummary(namespace, name string) bool {
+	if r.GenericEvents == nil || name == "" {
+		return false
+	}
+	r.clearDeployerFailureBackoff(types.NamespacedName{Namespace: namespace, Name: name})
+	return r.enqueueClusterSummaryImmediate(namespace, name)
+}
+
+// NotifyDeployerComplete is registered as FastDeployer's OnComplete callback so that
+// ClusterSummaryReconciler picks up finished deploy/undeploy results immediately
+// instead of waiting for normalRequeueAfter/deleteRequeueAfter polling.
+func (r *ClusterSummaryReconciler) NotifyDeployerComplete(
+	clusterNamespace, clusterName, applicant, featureID string,
+	_ libsveltosv1beta1.ClusterType,
+	cleanup bool,
+	jobErr error,
+) {
+
+	key := types.NamespacedName{Namespace: clusterNamespace, Name: applicant}
+	bk := deployerBackoffKey{cs: key, clusterName: clusterName, featureID: featureID, cleanup: cleanup}
+	if jobErr == nil {
+		r.clearDeployerFailureBackoffKey(bk)
+		r.expireCooldown(key)
+		// Clear any delete throttle too: if a ClusterSummary was marked for deletion
+		// while a deploy was in flight, reconcileDelete wakes immediately on completion.
+		r.expireDeletedInstance(key)
+		r.enqueueClusterSummaryImmediate(clusterNamespace, applicant)
+		return
+	}
+
+	// DryRun workers always return DryRunReconciliationError after writing reports or
+	// committing a pull-mode ConfigurationGroup. Let the normal requeue schedule drive
+	// the next cycle instead of immediately re-triggering and discarding staged bundles.
+	var dryRunErr *configv1beta1.DryRunReconciliationError
+	if errors.As(jobErr, &dryRunErr) {
+		return
+	}
+
+	r.failBackoffMu.Lock()
+	if r.failBackoffCounts == nil {
+		r.failBackoffCounts = make(map[deployerBackoffKey]int)
+	}
+	count := r.failBackoffCounts[bk] + 1
+	r.failBackoffCounts[bk] = count
+	delay := deployerFailureBackoffDelay(count)
+	if prev, ok := r.failBackoffTimers[bk]; ok {
+		prev.Stop()
+		delete(r.failBackoffTimers, bk)
+	}
+	if delay == 0 {
+		r.failBackoffMu.Unlock()
+		r.expireCooldown(key)
+		r.expireDeletedInstance(key)
+		r.enqueueClusterSummaryImmediate(clusterNamespace, applicant)
+		return
+	}
+	if r.failBackoffTimers == nil {
+		r.failBackoffTimers = make(map[deployerBackoffKey]*time.Timer)
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
+		r.failBackoffMu.Lock()
+		active := r.failBackoffTimers[bk] == timer
+		if active {
+			delete(r.failBackoffTimers, bk)
+		}
+		r.failBackoffMu.Unlock()
+		if !active {
+			return
+		}
+		r.expireCooldown(key)
+		r.expireDeletedInstance(key)
+		r.enqueueClusterSummaryImmediate(clusterNamespace, applicant)
+	})
+	r.failBackoffTimers[bk] = timer
+	r.failBackoffMu.Unlock()
 }
 
 // reconcileCooldown tracks when a ClusterSummary may next be reconciled and the spec
@@ -178,6 +429,33 @@ type reconcileCooldown struct {
 //+kubebuilder:rbac:groups="source.toolkit.fluxcd.io",resources=buckets,verbs=get;watch;list
 //+kubebuilder:rbac:groups="source.toolkit.fluxcd.io",resources=buckets/status,verbs=get;watch;list
 
+func (r *ClusterSummaryReconciler) fetchClusterSummary(ctx context.Context,
+	key types.NamespacedName, logger logr.Logger,
+) (*configv1beta1.ClusterSummary, error) {
+
+	clusterSummary := &configv1beta1.ClusterSummary{}
+	if err := r.Get(ctx, key, clusterSummary); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.clearWrittenRV(key)
+			r.clearDeployerFailureBackoff(key)
+			return nil, nil
+		}
+		logger.Error(err, "Failed to fetch clusterSummary")
+		return nil, fmt.Errorf("failed to fetch clusterSummary %s: %w", key, err)
+	}
+	if managementClusterAPIReader != nil && r.isStaleRV(key, clusterSummary.ResourceVersion) {
+		fresh := &configv1beta1.ClusterSummary{}
+		if freshErr := managementClusterAPIReader.Get(ctx, key, fresh); freshErr == nil {
+			fresh.TypeMeta = clusterSummary.TypeMeta
+			return fresh, nil
+		} else if apierrors.IsNotFound(freshErr) {
+			r.clearWrittenRV(key)
+			return nil, nil
+		}
+	}
+	return clusterSummary, nil
+}
+
 func (r *ClusterSummaryReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, reterr error) {
 	ctx, span := sveltosotel.StartSpan(ctx, "reconcile.clustersummary",
 		attribute.String("sveltos.namespace", req.Namespace),
@@ -191,17 +469,9 @@ func (r *ClusterSummaryReconciler) reconcile(ctx context.Context, req ctrl.Reque
 	logger := ctrl.LoggerFrom(ctx)
 	logger.V(logs.LogDebug).Info("Reconciling")
 
-	// Fecth the clusterSummary instance
-	clusterSummary := &configv1beta1.ClusterSummary{}
-	if err := r.Get(ctx, req.NamespacedName, clusterSummary); err != nil {
-		if apierrors.IsNotFound(err) {
-			return reconcile.Result{}, nil
-		}
-		logger.Error(err, "Failed to fetch clusterSummary")
-		return reconcile.Result{}, fmt.Errorf(
-			"failed to fetch clusterSummary %s: %w",
-			req.NamespacedName, err,
-		)
+	clusterSummary, err := r.fetchClusterSummary(ctx, req.NamespacedName, logger)
+	if err != nil || clusterSummary == nil {
+		return reconcile.Result{}, err
 	}
 
 	clusterSummaryScope, err := r.getClusterSummaryScope(ctx, clusterSummary, logger)
@@ -251,13 +521,15 @@ func (r *ClusterSummaryReconciler) reconcile(ctx context.Context, req ctrl.Reque
 	defer func() {
 		if err = clusterSummaryScope.Close(ctx); err != nil {
 			if apierrors.IsConflict(err) {
-				logger.V(logs.LogDebug).Info("conflict patching ClusterSummary status, will retry in 1 minute")
-				r.setNextReconcileTime(clusterSummaryScope, time.Minute)
-				result = ctrl.Result{RequeueAfter: time.Minute}
+				logger.V(logs.LogDebug).Info("conflict patching ClusterSummary status, retrying quickly")
+				result = ctrl.Result{RequeueAfter: conflictRequeueAfter}
 				return
 			}
 			reterr = err
 		} else {
+			if rv := clusterSummaryScope.LastPatchedResourceVersion(); rv != "" {
+				r.recordWrittenRV(req.NamespacedName, rv)
+			}
 			r.requeueWaitingClusterSummaries(ctx, clusterSummary, wasProvisioned, logger)
 		}
 	}()
@@ -377,18 +649,18 @@ func (r *ClusterSummaryReconciler) handleClusterNotUsable(ctx context.Context,
 }
 
 func (r *ClusterSummaryReconciler) updateDeletedInstancs(clusterSummaryScope *scope.ClusterSummaryScope) {
+	key := types.NamespacedName{
+		Namespace: clusterSummaryScope.Namespace(),
+		Name:      clusterSummaryScope.Name(),
+	}
+	r.clearDeployerFailureBackoff(key)
+
 	r.PolicyMux.Lock()
 	defer r.PolicyMux.Unlock()
 
-	r.DeletedInstances[types.NamespacedName{
-		Namespace: clusterSummaryScope.Namespace(),
-		Name:      clusterSummaryScope.Name(),
-	}] = time.Now()
+	r.DeletedInstances[key] = time.Now()
 
-	delete(r.NextReconcileTimes, types.NamespacedName{
-		Namespace: clusterSummaryScope.Namespace(),
-		Name:      clusterSummaryScope.Name(),
-	})
+	delete(r.NextReconcileTimes, key)
 }
 
 func (r *ClusterSummaryReconciler) reconcileDelete(
@@ -402,8 +674,6 @@ func (r *ClusterSummaryReconciler) reconcileDelete(
 	if r.blockOnInvalidTenantIdentity(clusterSummaryScope.ClusterSummary, logger) {
 		return reconcile.Result{}, nil
 	}
-
-	r.updateDeletedInstancs(clusterSummaryScope)
 
 	// HealthCheck and ClusterHealthCheck live in the management cluster: they can be removed
 	// whatever the state of the managed cluster is.
@@ -566,15 +836,41 @@ func (r *ClusterSummaryReconciler) postFinalizerCleanup(ctx context.Context,
 	clearClusterSummaryMetrics(clusterSummaryScope.ClusterSummary, logger)
 
 	cs := clusterSummaryScope.ClusterSummary
-	if err := sharding.UnregisterClusterShard(ctx, r.Client, libsveltosv1beta1.ComponentAddonManager,
-		getSveltosNamespace(), string(libsveltosv1beta1.FeatureHelm), cs.Spec.ClusterNamespace, cs.Spec.ClusterName,
-		cs.Spec.ClusterType); err != nil {
-		logger.V(logs.LogInfo).Info(fmt.Sprintf("failed to unregister cluster shard: %v", err))
-		return err
+	// Only unregister from the cluster-level shard ConfigMap when the cluster itself is
+	// gone or marked for deletion. Unregistering on every ClusterSummary deletion while
+	// the cluster is still alive causes clustersharding ConfigMap churn and 409 storms.
+	shouldUnregisterShard := false
+	if cluster, cErr := clusterproxy.GetCluster(ctx, r.Client, cs.Spec.ClusterNamespace,
+		cs.Spec.ClusterName, cs.Spec.ClusterType); cErr != nil {
+		if apierrors.IsNotFound(cErr) {
+			shouldUnregisterShard = true
+		}
+	} else if !cluster.GetDeletionTimestamp().IsZero() {
+		shouldUnregisterShard = true
+	}
+
+	if shouldUnregisterShard {
+		shardClient := r.shardConfigMapClient()
+		r.shardMu.Lock()
+		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			return sharding.UnregisterClusterShard(ctx, shardClient, libsveltosv1beta1.ComponentAddonManager,
+				getSveltosNamespace(), string(libsveltosv1beta1.FeatureHelm), cs.Spec.ClusterNamespace, cs.Spec.ClusterName,
+				cs.Spec.ClusterType)
+		})
+		if err == nil && r.registeredShards != nil {
+			delete(r.registeredShards, fmt.Sprintf("%s/%s/%s", cs.Spec.ClusterType, cs.Spec.ClusterNamespace, cs.Spec.ClusterName))
+		}
+		r.shardMu.Unlock()
+		if err != nil {
+			logger.V(logs.LogInfo).Info(fmt.Sprintf("failed to unregister cluster shard: %v", err))
+			return err
+		}
 	}
 
 	manager := getManager()
 	manager.stopStaleWatchForTemplateResourceRef(ctx, clusterSummaryScope.ClusterSummary, true)
+
+	r.clearWrittenRV(types.NamespacedName{Namespace: cs.Namespace, Name: cs.Name})
 
 	return nil
 }
@@ -756,6 +1052,14 @@ func (r *ClusterSummaryReconciler) proceedDeployingClusterSummary(ctx context.Co
 				"requeueAfter", r.HealthErrorRetryTime.String())
 			r.setNextReconcileTime(clusterSummaryScope, r.HealthErrorRetryTime)
 			return reconcile.Result{RequeueAfter: r.HealthErrorRetryTime}, nil
+		}
+
+		if isAsyncPendingError(err) && !clusterSummaryScope.IsDryRunSync() {
+			// Normal async deployer handoff (queued or in-progress): do not impose a
+			// NextReconcileTime cooldown or consecutive-failure backoff; FastDeployer's
+			// OnComplete callback wakes this ClusterSummary immediately when done.
+			logger.V(logs.LogDebug).Info("feature deployment in progress", "detail", err.Error())
+			return reconcile.Result{RequeueAfter: normalRequeueAfter}, nil
 		}
 
 		requeueAfter := normalRequeueAfter
@@ -952,6 +1256,12 @@ func (r *ClusterSummaryReconciler) SetupWithManager(ctx context.Context, mgr ctr
 
 	r.DeletedInstances = make(map[types.NamespacedName]time.Time)
 	r.NextReconcileTimes = make(map[types.NamespacedName]reconcileCooldown)
+	if r.GenericEvents == nil {
+		r.GenericEvents = make(chan event.GenericEvent, genericEventsBufferSize)
+	}
+	if err := c.Watch(source.Channel(r.GenericEvents, &handler.EnqueueRequestForObject{})); err != nil {
+		return fmt.Errorf("error setting up deployer completion watch: %w", err)
+	}
 	r.eventRecorder = mgr.GetEventRecorder("event-recorder")
 	r.ctrl = c
 
@@ -1199,6 +1509,10 @@ func (r *ClusterSummaryReconciler) updateChartMap(ctx context.Context, clusterSu
 		return nil
 	}
 
+	if len(clusterSummaryScope.ClusterSummary.Spec.ClusterProfileSpec.HelmCharts) == 0 {
+		return nil
+	}
+
 	chartManager, err := chartmanager.GetChartManagerInstance(ctx, r.Client)
 	if err != nil {
 		return err
@@ -1251,20 +1565,56 @@ func (r *ClusterSummaryReconciler) cleanMaps(clusterSummaryScope *scope.ClusterS
 
 	clusterSummaryInfo := getKeyFromObject(r.Scheme, clusterSummaryScope.ClusterSummary)
 
-	for i := range r.ClusterMap {
-		clusterSummarySet := r.ClusterMap[i]
-		clusterSummarySet.Erase(clusterSummaryInfo)
+	if r.csToCluster != nil {
+		if clusterRef, ok := r.csToCluster[*clusterSummaryInfo]; ok {
+			if s := r.ClusterMap[clusterRef]; s != nil {
+				s.Erase(clusterSummaryInfo)
+				if s.Len() == 0 {
+					delete(r.ClusterMap, clusterRef)
+				}
+			}
+			delete(r.csToCluster, *clusterSummaryInfo)
+		} else {
+			for i := range r.ClusterMap {
+				r.ClusterMap[i].Erase(clusterSummaryInfo)
+			}
+		}
+	} else {
+		for i := range r.ClusterMap {
+			clusterSummarySet := r.ClusterMap[i]
+			clusterSummarySet.Erase(clusterSummaryInfo)
+		}
 	}
 
-	for i := range r.ReferenceMap {
-		clusterSummarySet := r.ReferenceMap[i]
-		clusterSummarySet.Erase(clusterSummaryInfo)
+	if r.csToRefs != nil {
+		if prevRefs, ok := r.csToRefs[*clusterSummaryInfo]; ok {
+			for i := range prevRefs {
+				if s := r.ReferenceMap[prevRefs[i]]; s != nil {
+					s.Erase(clusterSummaryInfo)
+					if s.Len() == 0 {
+						delete(r.ReferenceMap, prevRefs[i])
+					}
+				}
+			}
+			delete(r.csToRefs, *clusterSummaryInfo)
+		} else {
+			for i := range r.ReferenceMap {
+				r.ReferenceMap[i].Erase(clusterSummaryInfo)
+			}
+		}
+	} else {
+		for i := range r.ReferenceMap {
+			clusterSummarySet := r.ReferenceMap[i]
+			clusterSummarySet.Erase(clusterSummaryInfo)
+		}
 	}
 
-	delete(r.DeletedInstances, types.NamespacedName{
+	csKey := types.NamespacedName{
 		Namespace: clusterSummaryScope.Namespace(),
 		Name:      clusterSummaryScope.Name(),
-	})
+	}
+	delete(r.DeletedInstances, csKey)
+	r.clearDeployerFailureBackoff(csKey)
 }
 
 func (r *ClusterSummaryReconciler) updateMaps(ctx context.Context, clusterSummaryScope *scope.ClusterSummaryScope,
@@ -1317,27 +1667,44 @@ func (r *ClusterSummaryReconciler) updateMaps(ctx context.Context, clusterSummar
 	clusterSummaryInfo := corev1.ObjectReference{APIVersion: configv1beta1.GroupVersion.String(),
 		Kind: configv1beta1.ClusterSummaryKind, Namespace: clusterSummaryScope.Namespace(),
 		Name: clusterSummaryScope.Name()}
-	r.getClusterMapForEntry(clusterInfo).Insert(&clusterSummaryInfo)
+	if r.csToCluster == nil {
+		r.csToCluster = make(map[corev1.ObjectReference]corev1.ObjectReference)
+	}
+	if r.csToRefs == nil {
+		r.csToRefs = make(map[corev1.ObjectReference][]corev1.ObjectReference)
+	}
 
-	for k, l := range r.ReferenceMap {
-		l.Erase(&clusterSummaryInfo)
-		if l.Len() == 0 {
-			delete(r.ReferenceMap, k)
+	r.getClusterMapForEntry(clusterInfo).Insert(&clusterSummaryInfo)
+	r.csToCluster[clusterSummaryInfo] = *clusterInfo
+
+	if prevRefs, ok := r.csToRefs[clusterSummaryInfo]; ok {
+		for i := range prevRefs {
+			k := prevRefs[i]
+			if l := r.ReferenceMap[k]; l != nil {
+				l.Erase(&clusterSummaryInfo)
+				if l.Len() == 0 {
+					delete(r.ReferenceMap, k)
+				}
+			}
+		}
+	} else {
+		for k, l := range r.ReferenceMap {
+			l.Erase(&clusterSummaryInfo)
+			if l.Len() == 0 {
+				delete(r.ReferenceMap, k)
+			}
 		}
 	}
 
 	// For each currently referenced instance, add ClusterSummary as consumer
-	for _, referencedResource := range currentReferences.Items() {
-		tmpResource := referencedResource
-		r.getReferenceMapForEntry(&tmpResource).Insert(
-			&corev1.ObjectReference{
-				APIVersion: configv1beta1.GroupVersion.String(),
-				Kind:       configv1beta1.ClusterSummaryKind,
-				Namespace:  clusterSummaryScope.Namespace(),
-				Name:       clusterSummaryScope.Name(),
-			},
-		)
+	items := currentReferences.Items()
+	nextRefs := make([]corev1.ObjectReference, len(items))
+	for i := range items {
+		tmpResource := items[i]
+		nextRefs[i] = tmpResource
+		r.getReferenceMapForEntry(&tmpResource).Insert(&clusterSummaryInfo)
 	}
+	r.csToRefs[clusterSummaryInfo] = nextRefs
 	return nil
 }
 
@@ -1882,9 +2249,44 @@ func (r *ClusterSummaryReconciler) updateClusterShardPair(ctx context.Context,
 		return err
 	}
 
-	if hasShardChanged, err := sharding.RegisterClusterShard(ctx, r.Client, libsveltosv1beta1.ComponentAddonManager,
-		getSveltosNamespace(), string(libsveltosv1beta1.FeatureHelm), r.ShardKey, clusterSummary.Spec.ClusterNamespace,
-		clusterSummary.Spec.ClusterName, clusterSummary.Spec.ClusterType); err != nil {
+	clusterKey := fmt.Sprintf("%s/%s/%s", clusterSummary.Spec.ClusterType,
+		clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName)
+
+	r.shardMu.RLock()
+	if r.registeredShards != nil {
+		if shard, ok := r.registeredShards[clusterKey]; ok && shard == r.ShardKey {
+			r.shardMu.RUnlock()
+			return nil
+		}
+	}
+	r.shardMu.RUnlock()
+
+	r.shardMu.Lock()
+	if r.registeredShards != nil {
+		if shard, ok := r.registeredShards[clusterKey]; ok && shard == r.ShardKey {
+			r.shardMu.Unlock()
+			return nil
+		}
+	}
+
+	shardClient := r.shardConfigMapClient()
+	var hasShardChanged bool
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var regErr error
+		hasShardChanged, regErr = sharding.RegisterClusterShard(ctx, shardClient, libsveltosv1beta1.ComponentAddonManager,
+			getSveltosNamespace(), string(libsveltosv1beta1.FeatureHelm), r.ShardKey, clusterSummary.Spec.ClusterNamespace,
+			clusterSummary.Spec.ClusterName, clusterSummary.Spec.ClusterType)
+		return regErr
+	})
+	if err == nil && !hasShardChanged {
+		if r.registeredShards == nil {
+			r.registeredShards = make(map[string]string)
+		}
+		r.registeredShards[clusterKey] = r.ShardKey
+	}
+	r.shardMu.Unlock()
+
+	if err != nil {
 		logger.V(logs.LogDebug).Info(fmt.Sprintf("failed to check/update cluster:shard pair %v", err))
 		return err
 	} else if hasShardChanged {
@@ -1896,6 +2298,76 @@ func (r *ClusterSummaryReconciler) updateClusterShardPair(ctx context.Context,
 	}
 
 	return nil
+}
+
+// directGetClient delegates Get and List to an uncached APIReader while delegating
+// mutations to Client, preventing stale-cache 409 conflicts on shared ConfigMaps and
+// stale ConfigurationGroup reads right after pull-mode staging completes.
+type directGetClient struct {
+	client.Client
+	reader client.Reader
+}
+
+func (d *directGetClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	return d.reader.Get(ctx, key, obj, opts...)
+}
+
+func (d *directGetClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	return d.reader.List(ctx, list, opts...)
+}
+
+func (r *ClusterSummaryReconciler) shardConfigMapClient() client.Client {
+	if managementClusterAPIReader != nil {
+		return &directGetClient{Client: r.Client, reader: managementClusterAPIReader}
+	}
+	return r.Client
+}
+
+func (r *ClusterSummaryReconciler) pullModeClient() client.Client {
+	if managementClusterAPIReader != nil {
+		return &directGetClient{Client: r.Client, reader: managementClusterAPIReader}
+	}
+	return r.Client
+}
+
+func (r *ClusterSummaryReconciler) recordWrittenRV(key types.NamespacedName, rv string) {
+	parsed, err := strconv.ParseUint(rv, rvDecimalBase, rvUint64Bits)
+	if err != nil || parsed == 0 {
+		return
+	}
+	now := time.Now()
+	r.rvMu.Lock()
+	if r.lastWrittenRV == nil {
+		r.lastWrittenRV = make(map[types.NamespacedName]writtenRVRecord)
+	}
+	cur := r.lastWrittenRV[key]
+	if parsed >= cur.rv || now.After(cur.expiresAt) {
+		r.lastWrittenRV[key] = writtenRVRecord{rv: parsed, expiresAt: now.Add(writtenRVTTL)}
+	}
+	r.rvMu.Unlock()
+}
+
+func (r *ClusterSummaryReconciler) isStaleRV(key types.NamespacedName, rv string) bool {
+	parsed, err := strconv.ParseUint(rv, rvDecimalBase, rvUint64Bits)
+	if err != nil || parsed == 0 {
+		return false
+	}
+	now := time.Now()
+	r.rvMu.Lock()
+	rec, ok := r.lastWrittenRV[key]
+	if ok && now.After(rec.expiresAt) {
+		delete(r.lastWrittenRV, key)
+		r.rvMu.Unlock()
+		return false
+	}
+	r.rvMu.Unlock()
+	return ok && rec.rv > 0 && parsed < rec.rv
+}
+
+func (r *ClusterSummaryReconciler) clearWrittenRV(key types.NamespacedName) {
+	r.rvMu.Lock()
+	delete(r.lastWrittenRV, key)
+	r.rvMu.Unlock()
 }
 
 // isClusterAShardMatch checks if cluster is matching this addon-controller deployment shard.
@@ -1932,6 +2404,17 @@ func (r *ClusterSummaryReconciler) refreshInternalState(ctx context.Context,
 	if err := r.deleteChartMap(ctx, clusterSummaryScope, logger); err != nil {
 		return err
 	}
+
+	// Evict shard cache entry when this cluster moves off our shard so that if it later
+	// returns to this shard, updateClusterShardPair re-registers with the shared ConfigMap
+	// and detects any shard transition.
+	cs := clusterSummaryScope.ClusterSummary
+	clusterKey := fmt.Sprintf("%s/%s/%s", cs.Spec.ClusterType, cs.Spec.ClusterNamespace, cs.Spec.ClusterName)
+	r.shardMu.Lock()
+	if r.registeredShards != nil {
+		delete(r.registeredShards, clusterKey)
+	}
+	r.shardMu.Unlock()
 
 	clusterInfo := &corev1.ObjectReference{
 		Namespace: clusterSummaryScope.ClusterSummary.Spec.ClusterNamespace,
@@ -1997,6 +2480,17 @@ func (r *ClusterSummaryReconciler) areDependenciesDeployed(ctx context.Context, 
 		}
 
 		if !isCluterSummaryProvisioned(cs) {
+			// Guard against informer-cache lag right after a prerequisite becomes Provisioned
+			// and immediately wakes its dependents via GenericEvents.
+			if managementClusterAPIReader != nil {
+				liveCS := &configv1beta1.ClusterSummary{}
+				if liveErr := managementClusterAPIReader.Get(ctx,
+					types.NamespacedName{Namespace: cs.Namespace, Name: cs.Name}, liveCS); liveErr == nil &&
+					isCluterSummaryProvisioned(liveCS) {
+
+					continue
+				}
+			}
 			msg := fmt.Sprintf("%s %s is a dependency and it is not fully deployed yet",
 				profileReference.Kind, profileName)
 			logger.V(logs.LogInfo).Info(msg)
@@ -2040,6 +2534,7 @@ func (r *ClusterSummaryReconciler) areDependentsRemoved(ctx context.Context, clu
 	clusterSummary := clusterSummaryScope.ClusterSummary
 
 	listOptions := []client.ListOption{
+		client.UnsafeDisableDeepCopy,
 		client.InNamespace(clusterSummary.Spec.ClusterNamespace),
 		client.MatchingLabels{
 			configv1beta1.ClusterNameLabel: clusterSummary.Spec.ClusterName,
@@ -2060,6 +2555,28 @@ func (r *ClusterSummaryReconciler) areDependentsRemoved(ctx context.Context, clu
 
 		for j := range other.Spec.ClusterProfileSpec.DependsOn {
 			if other.Spec.ClusterProfileSpec.DependsOn[j] == profileReference.Name {
+				// Guard against informer-cache lag right after a dependent removes its
+				// finalizer and immediately wakes its prerequisites via GenericEvents.
+				if managementClusterAPIReader != nil {
+					liveOther := &configv1beta1.ClusterSummary{}
+					liveErr := managementClusterAPIReader.Get(ctx,
+						types.NamespacedName{Namespace: other.Namespace, Name: other.Name}, liveOther)
+					if apierrors.IsNotFound(liveErr) {
+						break
+					}
+					if liveErr == nil {
+						stillDepends := false
+						for k := range liveOther.Spec.ClusterProfileSpec.DependsOn {
+							if liveOther.Spec.ClusterProfileSpec.DependsOn[k] == profileReference.Name {
+								stillDepends = true
+								break
+							}
+						}
+						if !stillDepends {
+							break
+						}
+					}
+				}
 				msg := fmt.Sprintf("%s still depends on this profile and has not been removed yet", other.Name)
 				logger.V(logs.LogInfo).Info(msg)
 				return false, msg, nil
@@ -2098,27 +2615,68 @@ func (r *ClusterSummaryReconciler) requeueWaitingClusterSummaries(ctx context.Co
 func (r *ClusterSummaryReconciler) requeueDependents(ctx context.Context,
 	clusterSummary *configv1beta1.ClusterSummary, logger logr.Logger) {
 
-	depManager, err := dependencymanager.GetManagerInstance()
-	if err != nil {
-		return
-	}
-
 	profileOwner, err := configv1beta1.GetProfileOwnerReference(clusterSummary)
 	if err != nil {
 		return
 	}
 
-	prerequisite := &corev1.ObjectReference{
-		Name:       profileOwner.Name,
-		Kind:       profileOwner.Kind,
-		APIVersion: configv1beta1.GroupVersion.String(),
-	}
-	if profileOwner.Kind == configv1beta1.ProfileKind {
-		prerequisite.Namespace = clusterSummary.Namespace
+	seen := make(map[types.NamespacedName]struct{})
+	var keys []types.NamespacedName
+
+	if depManager, dmErr := dependencymanager.GetManagerInstance(); dmErr == nil {
+		prerequisite := &corev1.ObjectReference{
+			Name:       profileOwner.Name,
+			Kind:       profileOwner.Kind,
+			APIVersion: configv1beta1.GroupVersion.String(),
+		}
+		if profileOwner.Kind == configv1beta1.ProfileKind {
+			prerequisite.Namespace = clusterSummary.Namespace
+		}
+
+		dependents := depManager.GetDependents(prerequisite, getClusterObjectReferenceFromClusterSummary(clusterSummary))
+		for _, k := range getDependentClusterSummaryKeys(clusterSummary, dependents) {
+			if _, ok := seen[k]; !ok {
+				seen[k] = struct{}{}
+				keys = append(keys, k)
+			}
+		}
 	}
 
-	dependents := depManager.GetDependents(prerequisite, getClusterObjectReferenceFromClusterSummary(clusterSummary))
-	r.retriggerClusterSummaries(ctx, getDependentClusterSummaryKeys(clusterSummary, dependents), logger)
+	// Also inspect cached ClusterSummaries on this cluster so dependents wake immediately
+	// even if dependencymanager has not indexed a newly created dependent yet or is disabled.
+	listOptions := []client.ListOption{
+		client.UnsafeDisableDeepCopy,
+		client.InNamespace(clusterSummary.Spec.ClusterNamespace),
+		client.MatchingLabels{
+			configv1beta1.ClusterNameLabel: clusterSummary.Spec.ClusterName,
+			configv1beta1.ClusterTypeLabel: string(clusterSummary.Spec.ClusterType),
+		},
+	}
+	csList := &configv1beta1.ClusterSummaryList{}
+	if listErr := r.List(ctx, csList, listOptions...); listErr == nil {
+		for i := range csList.Items {
+			other := &csList.Items[i]
+			if other.Name == clusterSummary.Name {
+				continue
+			}
+			otherOwner, ownerErr := configv1beta1.GetProfileOwnerReference(other)
+			if ownerErr != nil || otherOwner == nil || otherOwner.Kind != profileOwner.Kind {
+				continue
+			}
+			for j := range other.Spec.ClusterProfileSpec.DependsOn {
+				if other.Spec.ClusterProfileSpec.DependsOn[j] == profileOwner.Name {
+					k := types.NamespacedName{Namespace: other.Namespace, Name: other.Name}
+					if _, ok := seen[k]; !ok {
+						seen[k] = struct{}{}
+						keys = append(keys, k)
+					}
+					break
+				}
+			}
+		}
+	}
+
+	r.retriggerClusterSummaries(ctx, keys, logger)
 }
 
 // getDependentClusterSummaryKeys returns the keys of the ClusterSummaries, for the same cluster as
@@ -2183,6 +2741,9 @@ func (r *ClusterSummaryReconciler) retriggerClusterSummaries(ctx context.Context
 		}
 
 		logger.V(logs.LogDebug).Info(fmt.Sprintf("prerequisite provisioned. Requeuing ClusterSummary %s", keys[i]))
+		if r.EnqueueClusterSummary(keys[i].Namespace, keys[i].Name) {
+			continue
+		}
 		r.setRetriggerAnnotation(ctx, clusterSummary, logger)
 	}
 }
@@ -2210,6 +2771,9 @@ func (r *ClusterSummaryReconciler) requeuePrerequisites(ctx context.Context,
 
 		logger.V(logs.LogDebug).Info(fmt.Sprintf("dependent removed. Requeuing ClusterSummary %s", keys[i]))
 		r.expireDeletedInstance(keys[i])
+		if r.EnqueueClusterSummary(keys[i].Namespace, keys[i].Name) {
+			continue
+		}
 		r.setRetriggerAnnotation(ctx, prerequisite, logger)
 	}
 }
@@ -2588,6 +3152,16 @@ func (r *ClusterSummaryReconciler) removeFinalizer(clusterSummaryScope *scope.Cl
 
 func (r *ClusterSummaryReconciler) processUndeployError(clusterSummaryScope *scope.ClusterSummaryScope,
 	undeployError error, logger logr.Logger) (reconcile.Result, error) {
+
+	if isAsyncPendingError(undeployError) {
+		// Cleanup request was queued or is currently executing; do not apply the
+		// DeletedInstances 10s cooldown lockout so FastDeployer's OnComplete callback
+		// can remove the finalizer immediately upon completion.
+		logger.V(logs.LogDebug).Info("feature undeploy in progress", "detail", undeployError.Error())
+		return reconcile.Result{RequeueAfter: deleteRequeueAfter}, nil
+	}
+
+	r.updateDeletedInstancs(clusterSummaryScope)
 
 	var waitError *configv1beta1.WaitForProfileProcessingError
 	if errors.As(undeployError, &waitError) {

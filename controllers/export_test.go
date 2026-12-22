@@ -90,6 +90,9 @@ var (
 )
 
 var (
+	TemplateResourceWatchNamespace      = templateResourceWatchNamespace
+	StartWatcherForTemplateResourceRefs = (*ClusterSummaryReconciler).startWatcherForTemplateResourceRefs
+
 	IsFeatureDeployed                    = (*ClusterSummaryReconciler).isFeatureDeployed
 	IsFeatureFailedWithNonRetriableError = (*ClusterSummaryReconciler).isFeatureFailedWithNonRetriableError
 	GetHash                              = (*ClusterSummaryReconciler).getHash

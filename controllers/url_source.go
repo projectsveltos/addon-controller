@@ -52,6 +52,9 @@ const (
 	urlSourceKind      = "URL"
 	urlFetchTimeout    = 30 * time.Second
 	defaultURLInterval = 5 * time.Minute
+
+	// yamlDocumentSeparator is written between manifests read from different files or layers.
+	yamlDocumentSeparator = "\n---\n"
 )
 
 // remoteFetchOptions groups the options shared by every function that fetches
@@ -210,7 +213,7 @@ func fetchContent(ctx context.Context, rawURL string, opts remoteFetchOptions,
 // `flux push artifact`), an uncompressed tar, or a raw YAML/JSON blob;
 // gzip-compressed layers are decompressed before the tar is read. All
 // .yaml/.yml/.json files found across all layers (or the raw blob itself)
-// are concatenated and returned.
+// are concatenated, as separate YAML documents, and returned.
 // Supported Secret keys: "token" (pre-obtained bearer token), "username"+"password" (basic auth
 // exchanged for a registry token), "caFile" (PEM CA for TLS verification).
 // The secretRef Name and Namespace support Go templating against the target cluster.
@@ -229,6 +232,15 @@ func fetchOCI(ctx context.Context, rawURL string, opts remoteFetchOptions,
 		content, err := extractYAMLFromLayer(raw, rawURL, logger)
 		if err != nil {
 			return nil, err
+		}
+		if len(content) == 0 {
+			continue
+		}
+		if buf.Len() > 0 && !bytes.HasSuffix(buf.Bytes(), []byte(yamlDocumentSeparator)) {
+			// Unlike the content of a tar layer, a raw layer does not end with a document
+			// separator, and possibly not even with a newline. Without one, its last document
+			// and the first document of this layer would be read as a single document.
+			buf.WriteString(yamlDocumentSeparator)
 		}
 		buf.Write(content)
 	}
@@ -417,7 +429,7 @@ func extractYAMLFromLayer(raw []byte, rawURL string, logger logr.Logger) ([]byte
 					hdr.Name, rawURL, err)
 			}
 			buf.Write(content)
-			buf.WriteString("\n---\n")
+			buf.WriteString(yamlDocumentSeparator)
 		}
 		hdr, err = tr.Next()
 		if err == io.EOF {

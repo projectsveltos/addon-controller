@@ -49,6 +49,8 @@ import (
 
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
+	"github.com/projectsveltos/libsveltos/lib/deployer"
+	"github.com/projectsveltos/libsveltos/lib/k8s_utils"
 )
 
 // buildTar creates an uncompressed tar archive containing the given files.
@@ -273,17 +275,21 @@ var _ = Describe("pullOCIArtifactLayers (plain HTTP)", func() {
 
 	// servePlainOCIRegistry starts an in-process, plain-HTTP OCI registry
 	// (github.com/google/go-containerregistry/pkg/registry) seeded with a
-	// single-layer artifact tagged tag, and returns the "oci://" reference to
-	// pull it back alongside a cleanup func.
-	servePlainOCIRegistry := func(tag string, layerContent []byte) (string, func()) {
+	// artifact tagged tag, with one layer per layerContents entry, and returns
+	// the "oci://" reference to pull it back alongside a cleanup func.
+	servePlainOCIRegistry := func(tag string, layerContents ...[]byte) (string, func()) {
 		server := httptest.NewServer(registry.New())
 
 		store := memory.New()
-		layerDesc := content.NewDescriptorFromBytes("application/vnd.projectsveltos.yaml", layerContent)
-		Expect(store.Push(context.TODO(), layerDesc, bytes.NewReader(layerContent))).To(Succeed())
+		layers := make([]ocispec.Descriptor, 0, len(layerContents))
+		for _, layerContent := range layerContents {
+			layerDesc := content.NewDescriptorFromBytes("application/vnd.projectsveltos.yaml", layerContent)
+			Expect(store.Push(context.TODO(), layerDesc, bytes.NewReader(layerContent))).To(Succeed())
+			layers = append(layers, layerDesc)
+		}
 
 		manifestDesc, err := oras.PackManifest(context.TODO(), store, oras.PackManifestVersion1_1,
-			"application/vnd.projectsveltos.manifest", oras.PackManifestOptions{Layers: []ocispec.Descriptor{layerDesc}})
+			"application/vnd.projectsveltos.manifest", oras.PackManifestOptions{Layers: layers})
 		Expect(err).ToNot(HaveOccurred())
 		Expect(store.Tag(context.TODO(), manifestDesc, tag)).To(Succeed())
 
@@ -310,6 +316,48 @@ var _ = Describe("pullOCIArtifactLayers (plain HTTP)", func() {
 		Expect(err).ToNot(HaveOccurred())
 		Expect(got).To(Equal(layerContent))
 	})
+
+	DescribeTable("keeps the manifests of different layers apart", func(layers ...string) {
+		layerContents := make([][]byte, len(layers))
+		for i := range layers {
+			layerContents[i] = []byte(layers[i])
+		}
+		ociURL, cleanup := servePlainOCIRegistry("v1", layerContents...)
+		defer cleanup()
+
+		got, err := fetchOCI(context.TODO(), ociURL, remoteFetchOptions{plainHTTP: true},
+			"", "", libsveltosv1beta1.ClusterTypeCapi, logger)
+		Expect(err).ToNot(HaveOccurred())
+
+		documents, err := deployer.CustomSplit(string(got))
+		Expect(err).ToNot(HaveOccurred())
+		names := make([]string, len(documents))
+		for i := range documents {
+			resource, err := k8s_utils.GetUnstructured([]byte(documents[i]))
+			Expect(err).ToNot(HaveOccurred())
+			names[i] = resource.GetName()
+		}
+		Expect(names).To(Equal([]string{"first", "second"}))
+	},
+		Entry("raw YAML",
+			"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: first\n",
+			"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: second\n"),
+		Entry("raw YAML without a final newline",
+			"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: first",
+			"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: second"),
+		Entry("raw JSON",
+			`{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"first"}}`,
+			`{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"second"}}`),
+		Entry("a tar archive and raw YAML",
+			string(buildTar(map[string]string{
+				"first.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: first\n"})),
+			"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: second\n"),
+		Entry("raw YAML and a tar archive, around one without manifests",
+			"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: first\n",
+			string(buildTar(map[string]string{"LICENSE": "Apache"})),
+			string(buildTar(map[string]string{
+				"second.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: second\n"}))),
+	)
 
 	It("fails without PlainHTTP against a plain-HTTP registry", func() {
 		layerContent := []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: oci-plain-http\n")

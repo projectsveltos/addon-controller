@@ -584,7 +584,7 @@ func deployUnstructuredResources(ctx context.Context, restConfig *rest.Config,
 	for i := range referencedUnstructured {
 		policy := referencedUnstructured[i]
 
-		dr, err := k8s_utils.GetDynamicResourceInterface(restConfig, policy.GroupVersionKind(), policy.GetNamespace())
+		dr, err := getManagementClusterDynamicResourceInterface(restConfig, policy.GroupVersionKind(), policy.GetNamespace())
 		if err != nil {
 			logger.V(logs.LogInfo).Info(fmt.Sprintf("failed to get dynamic client: %v", err))
 			return err
@@ -868,7 +868,7 @@ func removeDriftDetectionManagerFromManagementCluster(ctx context.Context,
 			policy.SetNamespace(getSveltosNamespace())
 		}
 
-		dr, err := k8s_utils.GetDynamicResourceInterface(restConfig, policy.GroupVersionKind(), policy.GetNamespace())
+		dr, err := getManagementClusterDynamicResourceInterface(restConfig, policy.GroupVersionKind(), policy.GetNamespace())
 		if err != nil {
 			logger.V(logs.LogInfo).Info(fmt.Sprintf("failed to get dynamic client: %v", err))
 			return err

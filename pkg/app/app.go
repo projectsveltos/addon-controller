@@ -68,6 +68,7 @@ import (
 	"github.com/projectsveltos/addon-controller/internal/telemetry"
 	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
+	"github.com/projectsveltos/libsveltos/lib/clustercache"
 	"github.com/projectsveltos/libsveltos/lib/clusterproxy"
 	"github.com/projectsveltos/libsveltos/lib/crd"
 	"github.com/projectsveltos/libsveltos/lib/deployer"
@@ -230,6 +231,9 @@ func initOpenTelemetry(ctx context.Context) func() {
 		setupLog.Error(err, "unable to initialize OpenTelemetry")
 		os.Exit(1)
 	}
+	clustercache.SetTransportWrapper(func(rt http.RoundTripper) http.RoundTripper {
+		return sveltosotel.WrapTransport("managed", rt)
+	})
 	return func() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), otelShutdownTimeout)
 		defer cancel()

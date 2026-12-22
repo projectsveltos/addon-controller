@@ -24,6 +24,7 @@ import (
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -158,18 +159,21 @@ func (m *manager) startWatcherForTemplateResourceRef(ctx context.Context, gvk sc
 		Name:       clusterSummary.Name,
 	}
 
-	resource := ref.Resource
-
-	var err error
-	// If namespace is not defined, default to cluster namespace
-	resource.Namespace, err = getTemplateResourceNamespace(ctx, clusterSummary, ref)
+	ns, err := templateResourceWatchNamespace(ctx, clusterSummary, ref)
 	if err != nil {
 		return err
 	}
 
-	resource.Name, err = getTemplateResourceName(ctx, clusterSummary, ref)
+	name, err := getTemplateResourceName(ctx, clusterSummary, ref)
 	if err != nil {
 		return err
+	}
+
+	resource := corev1.ObjectReference{
+		APIVersion: gvk.GroupVersion().String(),
+		Kind:       gvk.Kind,
+		Namespace:  ns,
+		Name:       name,
 	}
 
 	m.watchMu.Lock()
@@ -295,23 +299,20 @@ func (m *manager) stopStaleWatchForTemplateResourceRef(ctx context.Context,
 	currentResources := make(map[corev1.ObjectReference]bool)
 	if !removeAll {
 		for i := range clusterSummary.Spec.ClusterProfileSpec.TemplateResourceRefs {
-			resource := &clusterSummary.Spec.ClusterProfileSpec.TemplateResourceRefs[i].Resource
-			var err error
-			resource.Namespace, err = getTemplateResourceNamespace(ctx, clusterSummary,
-				&clusterSummary.Spec.ClusterProfileSpec.TemplateResourceRefs[i])
+			ref := &clusterSummary.Spec.ClusterProfileSpec.TemplateResourceRefs[i]
+			ns, err := templateResourceWatchNamespace(ctx, clusterSummary, ref)
 			if err != nil {
 				continue
 			}
-			resource.Name, _ = getTemplateResourceName(ctx, clusterSummary,
-				&clusterSummary.Spec.ClusterProfileSpec.TemplateResourceRefs[i])
+			name, _ := getTemplateResourceName(ctx, clusterSummary, ref)
 
-			currentResources[*resource] = true
-
-			gvk := schema.GroupVersionKind{
-				Kind:    resource.Kind,
-				Group:   resource.GroupVersionKind().Group,
-				Version: resource.GroupVersionKind().Version,
-			}
+			gvk := schema.FromAPIVersionAndKind(ref.Resource.APIVersion, ref.Resource.Kind)
+			currentResources[corev1.ObjectReference{
+				APIVersion: gvk.GroupVersion().String(),
+				Kind:       gvk.Kind,
+				Namespace:  ns,
+				Name:       name,
+			}] = true
 			currentGVKs[gvk] = true
 		}
 	}
@@ -775,4 +776,33 @@ func (m *manager) setResourceMapEntryForFeatureID(resource *corev1.ObjectReferen
 		// No resources can be deployed in the management cluster because of helm
 		panic(1)
 	}
+}
+
+func templateResourceWatchNamespace(ctx context.Context, clusterSummary *configv1beta1.ClusterSummary,
+	ref *configv1beta1.TemplateResourceRef) (string, error) {
+
+	gvk := schema.FromAPIVersionAndKind(ref.Resource.APIVersion, ref.Resource.Kind)
+	if isClusterScopedTemplateResourceGVK(gvk) {
+		return "", nil
+	}
+	return getTemplateResourceNamespace(ctx, clusterSummary, ref)
+}
+
+func isClusterScopedTemplateResourceGVK(gvk schema.GroupVersionKind) bool {
+	if c := getManagementClusterClient(); c != nil && c.RESTMapper() != nil {
+		if mapping, err := c.RESTMapper().RESTMapping(gvk.GroupKind(), gvk.Version); err == nil {
+			return mapping.Scope.Name() == meta.RESTScopeNameRoot
+		}
+	}
+	mapper := getManagementClusterMapper()
+	if mapper == nil {
+		return false
+	}
+	mapping, err := mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+	if err != nil && meta.IsNoMatchError(err) {
+		invalidateManagementClusterCachedDiscover()
+		resetManagementClusterMapper()
+		mapping, err = mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+	}
+	return err == nil && mapping.Scope.Name() == meta.RESTScopeNameRoot
 }

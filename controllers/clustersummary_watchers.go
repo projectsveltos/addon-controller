@@ -710,7 +710,7 @@ func (m *manager) setGVKMapEntryForFeatureID(gvk schema.GroupVersionKind, fID li
 		if currentSet.Len() != 0 {
 			m.requestorForMgmtResourcesPolicyRef[gvk] = currentSet
 		} else {
-			delete(m.requestorForMgmtResourcesKustomizeRef, gvk)
+			delete(m.requestorForMgmtResourcesPolicyRef, gvk)
 		}
 	case libsveltosv1beta1.FeatureHelm:
 		// No resources can be deployed in the management cluster because of helm

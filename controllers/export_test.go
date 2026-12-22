@@ -19,16 +19,20 @@ package controllers
 import (
 	"context"
 	"strings"
+	"sync"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
+	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
+	libsveltosset "github.com/projectsveltos/libsveltos/lib/set"
 )
 
 // SetEventRecorder injects an EventRecorder into a ClusterSummaryReconciler for tests, since the
@@ -627,3 +631,50 @@ func (k *keyedLock) Lock(ctx context.Context, key string) (unlock func(), err er
 var (
 	GetManagedClusterServiceAccountNamespace = getManagedClusterServiceAccountNamespace
 )
+
+// TestWatcherManager exposes an isolated watcher manager for tests.
+type TestWatcherManager struct{ m *manager }
+
+func NewTestWatcherManager() *TestWatcherManager {
+	return &TestWatcherManager{m: &manager{
+		log:                                     logr.Discard(),
+		watchMu:                                 &sync.RWMutex{},
+		watchers:                                make(map[schema.GroupVersionKind]context.CancelFunc),
+		requestorForMgmtResourcesKustomizeRef:   make(map[schema.GroupVersionKind]*libsveltosset.Set),
+		requestorForMgmtResourcesPolicyRef:      make(map[schema.GroupVersionKind]*libsveltosset.Set),
+		requestorForTemplateResourceRefs:        make(map[schema.GroupVersionKind]*libsveltosset.Set),
+		mgmtResourcesWatchedKustomizeRef:        make(map[corev1.ObjectReference]*libsveltosset.Set),
+		mgmtResourcesWatchedPolicyRef:           make(map[corev1.ObjectReference]*libsveltosset.Set),
+		templateResourceRefsWatched:             make(map[corev1.ObjectReference]*libsveltosset.Set),
+		templateResourceRefsWatchedIgnoreStatus: make(map[corev1.ObjectReference]*libsveltosset.Set),
+	}}
+}
+
+func (w *TestWatcherManager) RegisterMgmtWatch(gvk schema.GroupVersionKind, resource *corev1.ObjectReference,
+	cs *configv1beta1.ClusterSummary, fID libsveltosv1beta1.FeatureID, cancel context.CancelFunc) {
+
+	consumer := &corev1.ObjectReference{
+		APIVersion: configv1beta1.GroupVersion.Group,
+		Kind:       configv1beta1.ClusterSummaryKind,
+		Namespace:  cs.Namespace,
+		Name:       cs.Name,
+	}
+	if cancel != nil {
+		w.m.watchers[gvk] = cancel
+	}
+	w.m.getGVKMapEntryForFeatureID(gvk, fID).Insert(consumer)
+	w.m.getResourceMapEntryForFeatureID(resource, fID).Insert(consumer)
+}
+
+func (w *TestWatcherManager) StopStaleWatchForMgmtResource(current map[corev1.ObjectReference]bool,
+	cs *configv1beta1.ClusterSummary, fID libsveltosv1beta1.FeatureID) {
+
+	w.m.stopStaleWatchForMgmtResource(current, cs, fID)
+}
+
+func (w *TestWatcherManager) WatcherState(gvk schema.GroupVersionKind) (watching, hasPolicy, hasKustomize bool) {
+	_, watching = w.m.watchers[gvk]
+	_, hasPolicy = w.m.requestorForMgmtResourcesPolicyRef[gvk]
+	_, hasKustomize = w.m.requestorForMgmtResourcesKustomizeRef[gvk]
+	return watching, hasPolicy, hasKustomize
+}

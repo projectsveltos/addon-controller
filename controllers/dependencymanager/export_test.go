@@ -16,6 +16,8 @@ limitations under the License.
 
 package dependencymanager
 
+var CalculateHash = calculateHash
+
 func (m *instance) GetTrackedProfiles() ProfileDeployments {
 	return m.profileClusterRequests
 }

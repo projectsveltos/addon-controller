@@ -222,6 +222,30 @@ var _ = Describe("Dependency manager", func() {
 
 		verifyNoDeployments(dependencies)
 	})
+
+	It("calculateHash produces different hashes for different clusters of the same count", func() {
+		ns := randomString()
+		clusterA := corev1.ObjectReference{
+			Namespace:  ns,
+			Name:       "cluster-a",
+			Kind:       libsveltosv1beta1.SveltosClusterKind,
+			APIVersion: libsveltosv1beta1.GroupVersion.String(),
+		}
+		clusterB := corev1.ObjectReference{
+			Namespace:  ns,
+			Name:       "cluster-b",
+			Kind:       libsveltosv1beta1.SveltosClusterKind,
+			APIVersion: libsveltosv1beta1.GroupVersion.String(),
+		}
+
+		hashA := dependencymanager.CalculateHash(map[corev1.ObjectReference]dependencymanager.RequestingProfiles{
+			clusterA: {},
+		})
+		hashB := dependencymanager.CalculateHash(map[corev1.ObjectReference]dependencymanager.RequestingProfiles{
+			clusterB: {},
+		})
+		Expect(hashA).ToNot(Equal(hashB))
+	})
 })
 
 func setupScheme() *runtime.Scheme {

@@ -133,7 +133,10 @@ var (
 	ClusterPromotionUpdateMaps               = (*ClusterPromotionReconciler).updateMaps
 	ClusterPromotionCleanMaps                = (*ClusterPromotionReconciler).cleanMaps
 	RequeueClusterSummaryForCluster          = (*ClusterSummaryReconciler).requeueClusterSummaryForCluster
+	RequeueClusterSummaryForSveltosCluster   = (*ClusterSummaryReconciler).requeueClusterSummaryForSveltosCluster
 	RequeueClusterSummaryForProfile          = (*ClusterSummaryReconciler).requeueClusterSummaryForProfile
+	RefreshInternalState                     = (*ClusterSummaryReconciler).refreshInternalState
+	ClusterSummaryCleanMaps                  = (*ClusterSummaryReconciler).cleanMaps
 	HandleDeployerError                      = (*ClusterSummaryReconciler).handleDeployerError
 	GetFeatureSummaryForFeatureID            = getFeatureSummaryForFeatureID
 

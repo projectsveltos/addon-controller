@@ -19,6 +19,7 @@ package controllers_test
 import (
 	"context"
 	"sync"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -26,6 +27,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/klog/v2/textlogger"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -33,6 +35,7 @@ import (
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
 	"github.com/projectsveltos/addon-controller/controllers"
 	"github.com/projectsveltos/addon-controller/lib/clusterops"
+	"github.com/projectsveltos/addon-controller/pkg/scope"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	libsveltosset "github.com/projectsveltos/libsveltos/lib/set"
 )
@@ -193,5 +196,58 @@ var _ = Describe("ClusterSummaryTransformations map functions", func() {
 		requests := controllers.RequeueClusterSummaryForProfile(reconciler, context.TODO(), profile)
 		Expect(requests).To(HaveLen(1))
 		Expect(requests[0].NamespacedName).To(Equal(types.NamespacedName{Namespace: owned.Namespace, Name: owned.Name}))
+	})
+
+	It("RefreshInternalState registers SveltosCluster and ClusterSummary kinds so shard requeue and cleanMaps match", func() {
+		clusterName := randomString()
+		sveltosCluster := &libsveltosv1beta1.SveltosCluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: namespace,
+				Name:      clusterName,
+			},
+		}
+		cs := &configv1beta1.ClusterSummary{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: namespace,
+				Name:      randomString(),
+			},
+			Spec: configv1beta1.ClusterSummarySpec{
+				ClusterNamespace: namespace,
+				ClusterName:      clusterName,
+				ClusterType:      libsveltosv1beta1.ClusterTypeSveltos,
+			},
+		}
+
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sveltosCluster, cs).Build()
+		logger := textlogger.NewLogger(textlogger.NewConfig())
+		reconciler := &controllers.ClusterSummaryReconciler{
+			Client:           c,
+			Scheme:           scheme,
+			Logger:           logger,
+			PolicyMux:        sync.Mutex{},
+			ClusterMap:       make(map[corev1.ObjectReference]*libsveltosset.Set),
+			ReferenceMap:     make(map[corev1.ObjectReference]*libsveltosset.Set),
+			DeletedInstances: make(map[types.NamespacedName]time.Time),
+		}
+
+		csScope, err := scope.NewClusterSummaryScope(&scope.ClusterSummaryScopeParams{
+			Client:         c,
+			Logger:         logger,
+			ClusterSummary: cs,
+			ControllerName: "clustersummary",
+		})
+		Expect(err).To(BeNil())
+
+		Expect(controllers.RefreshInternalState(reconciler, context.TODO(), csScope, logger)).To(Succeed())
+
+		requests := controllers.RequeueClusterSummaryForSveltosCluster(reconciler, context.TODO(), sveltosCluster)
+		Expect(requests).To(Equal([]reconcile.Request{
+			{NamespacedName: types.NamespacedName{Namespace: cs.Namespace, Name: cs.Name}},
+		}))
+
+		controllers.ClusterSummaryCleanMaps(reconciler, csScope)
+
+		requests = controllers.RequeueClusterSummaryForSveltosCluster(reconciler, context.TODO(), sveltosCluster)
+		Expect(requests).To(BeEmpty())
 	})
 })

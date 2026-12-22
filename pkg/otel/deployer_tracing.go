@@ -136,8 +136,6 @@ func (d *InstrumentedDeployer) Deploy(
 			msg := sanitizeErrorMessage(err)
 			execSpan.SetStatus(codes.Error, msg)
 			execSpan.SetAttributes(attribute.String("error.message", msg))
-		} else {
-			execSpan.SetStatus(codes.Ok, "")
 		}
 		execSpan.End(trace.WithTimestamp(finishTime))
 

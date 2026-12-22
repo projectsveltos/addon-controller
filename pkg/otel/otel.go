@@ -137,8 +137,6 @@ func EndSpan(span trace.Span, err error) {
 		msg := sanitizeErrorMessage(err)
 		span.SetStatus(codes.Error, msg)
 		span.SetAttributes(attribute.String("error.message", msg))
-	} else {
-		span.SetStatus(codes.Ok, "")
 	}
 	span.End()
 }
@@ -302,10 +300,8 @@ func (t *k8sTracingTransport) RoundTrip(req *http.Request) (*http.Response, erro
 		return resp, err
 	}
 	span.SetAttributes(attribute.Int("http.status_code", resp.StatusCode))
-	if resp.StatusCode >= http.StatusBadRequest {
+	if resp.StatusCode >= http.StatusInternalServerError || resp.StatusCode == http.StatusTooManyRequests {
 		span.SetStatus(codes.Error, resp.Status)
-	} else {
-		span.SetStatus(codes.Ok, "")
 	}
 	span.End()
 	return resp, nil

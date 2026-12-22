@@ -1453,11 +1453,10 @@ func getMapperAndDynamicClient(ctx context.Context, isMgmtCluster bool, localCon
 	}
 	mapper := restmapper.NewDiscoveryRESTMapper(groupResources)
 
-	dynCfg := remoteConfig
-	if isMgmtCluster {
-		dynCfg = localConfig
-	}
-	d, err := dynamic.NewForConfig(dynCfg)
+	// Keep remoteConfig (not the tenant-impersonated localConfig) for the dynamic client,
+	// matching listDeployedResources which performs a cluster-wide List while localClient
+	// enforces tenant permissions on Delete.
+	d, err := dynamic.NewForConfig(remoteConfig)
 	if err != nil {
 		return nil, nil, false, err
 	}

@@ -441,8 +441,8 @@ func calculateHash(data map[corev1.ObjectReference]RequestingProfiles) []byte {
 
 	sort.Sort(SortedCorev1ObjectReference(keys))
 
-	for k := range keys {
-		config += render.AsCode(k)
+	for i := range keys {
+		config += render.AsCode(keys[i])
 	}
 
 	h.Write([]byte(config))

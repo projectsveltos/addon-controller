@@ -50,9 +50,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 
+	"go.opentelemetry.io/otel/attribute"
+
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
 	"github.com/projectsveltos/addon-controller/controllers/chartmanager"
 	"github.com/projectsveltos/addon-controller/lib/clusterops"
+	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	"github.com/projectsveltos/libsveltos/lib/clustercache"
 	"github.com/projectsveltos/libsveltos/lib/clusterproxy"
@@ -528,9 +531,25 @@ func getClusterScopingAnnotation(resource *unstructured.Unstructured, isMgmtClus
 // Returns an error if one occurred. Otherwise it returns a slice containing the name of
 // the policies deployed in the form of kind.group:namespace:name for namespaced policies
 // and kind.group::name for cluster wide policies.
-//
-//nolint:funlen // requires a lot of arguments because kustomize and plain resources are using this function
 func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destConfig *rest.Config,
+	destClient client.Client, referencedUnstructured []*unstructured.Unstructured, referencedObject *corev1.ObjectReference,
+	referenceTier int32, skipNamespaceCreation, forceRecreate bool, featureID libsveltosv1beta1.FeatureID,
+	clusterSummary *configv1beta1.ClusterSummary, subresources []string, logger logr.Logger,
+) (reports []libsveltosv1beta1.ResourceReport, err error) {
+
+	ctx, span := sveltosotel.StartSpan(ctx, "resources.deploy_unstructured",
+		attribute.Int("sveltos.resource_count", len(referencedUnstructured)),
+		attribute.String("sveltos.feature", string(featureID)),
+		attribute.Bool("sveltos.mgmt_cluster", deployingToMgmtCluster))
+	defer func() { sveltosotel.EndSpan(span, err) }()
+
+	return deployUnstructuredPolicies(ctx, deployingToMgmtCluster, destConfig, destClient,
+		referencedUnstructured, referencedObject, referenceTier, skipNamespaceCreation,
+		forceRecreate, featureID, clusterSummary, subresources, logger)
+}
+
+//nolint:funlen // requires a lot of arguments because kustomize and plain resources are using this function
+func deployUnstructuredPolicies(ctx context.Context, deployingToMgmtCluster bool, destConfig *rest.Config,
 	destClient client.Client, referencedUnstructured []*unstructured.Unstructured, referencedObject *corev1.ObjectReference,
 	referenceTier int32, skipNamespaceCreation, forceRecreate bool, featureID libsveltosv1beta1.FeatureID,
 	clusterSummary *configv1beta1.ClusterSummary, subresources []string, logger logr.Logger,
@@ -544,6 +563,7 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 	conflictErrorMsg := ""
 	errorMsg := ""
 	reports = make([]libsveltosv1beta1.ResourceReport, 0)
+
 	for i := range referencedUnstructured {
 		policy := referencedUnstructured[i]
 

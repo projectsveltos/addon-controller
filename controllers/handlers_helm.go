@@ -81,9 +81,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 
+	"go.opentelemetry.io/otel/attribute"
+
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
 	"github.com/projectsveltos/addon-controller/controllers/chartmanager"
 	"github.com/projectsveltos/addon-controller/lib/clusterops"
+	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	"github.com/projectsveltos/libsveltos/lib/clustercache"
 	"github.com/projectsveltos/libsveltos/lib/clusterproxy"
@@ -147,7 +150,12 @@ type releaseInfo struct {
 func deployHelmCharts(ctx context.Context, c client.Client,
 	clusterNamespace, clusterName, applicant, _ string,
 	clusterType libsveltosv1beta1.ClusterType,
-	o deployer.Options, logger logr.Logger) error {
+	o deployer.Options, logger logr.Logger) (retErr error) {
+
+	ctx, otelSpan := sveltosotel.StartSpan(ctx, "feature.helm.deploy",
+		attribute.String("sveltos.cluster", clusterNamespace+"/"+clusterName),
+		attribute.String("sveltos.applicant", applicant))
+	defer func() { sveltosotel.EndSpan(otelSpan, retErr) }()
 
 	// Get ClusterSummary that requested this
 	clusterSummary, remoteClient, err := getClusterSummaryAndClusterClient(ctx, clusterNamespace, applicant, c, logger)

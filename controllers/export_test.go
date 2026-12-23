@@ -20,6 +20,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -637,7 +638,17 @@ func (k *keyedLock) Lock(ctx context.Context, key string) (unlock func(), err er
 var (
 	GetManagedClusterServiceAccountNamespace = getManagedClusterServiceAccountNamespace
 	GetDynamicResourceInterface              = getDynamicResourceInterface
+	ClearDeployerFailureBackoff              = (*ClusterSummaryReconciler).clearDeployerFailureBackoff
+	ShouldCheckPullModeStatus                = (*ClusterSummaryReconciler).shouldCheckPullModeStatus
 )
+
+func SetDeployerFailBackoffBase(d time.Duration) (restore func()) {
+	orig := deployerFailBackoffBase
+	deployerFailBackoffBase = d
+	return func() {
+		deployerFailBackoffBase = orig
+	}
+}
 
 // TestWatcherManager exposes an isolated watcher manager for tests.
 type TestWatcherManager struct{ m *manager }

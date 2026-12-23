@@ -39,6 +39,47 @@ type ClusterSummaryScopeParams struct {
 	ControllerName string
 }
 
+// rvCapturingClient wraps client.Client for patch.Helper so we capture the
+// server-returned ResourceVersion after Patch/Status().Patch calls (since
+// CAPI's patch.Helper patches an internal copy rather than mutating the caller's object).
+type rvCapturingClient struct {
+	client.Client
+	lastRV *string
+}
+
+func (c *rvCapturingClient) Patch(ctx context.Context, obj client.Object, p client.Patch,
+	opts ...client.PatchOption) error {
+
+	if err := c.Client.Patch(ctx, obj, p, opts...); err != nil {
+		return err
+	}
+	if rv := obj.GetResourceVersion(); rv != "" {
+		*c.lastRV = rv
+	}
+	return nil
+}
+
+func (c *rvCapturingClient) Status() client.SubResourceWriter {
+	return &rvCapturingStatusWriter{SubResourceWriter: c.Client.Status(), lastRV: c.lastRV}
+}
+
+type rvCapturingStatusWriter struct {
+	client.SubResourceWriter
+	lastRV *string
+}
+
+func (w *rvCapturingStatusWriter) Patch(ctx context.Context, obj client.Object, p client.Patch,
+	opts ...client.SubResourcePatchOption) error {
+
+	if err := w.SubResourceWriter.Patch(ctx, obj, p, opts...); err != nil {
+		return err
+	}
+	if rv := obj.GetResourceVersion(); rv != "" {
+		*w.lastRV = rv
+	}
+	return nil
+}
+
 // NewClusterSummaryScope creates a new ClusterSummary Scope from the supplied parameters.
 // This is meant to be called for each reconcile iteration.
 func NewClusterSummaryScope(params *ClusterSummaryScopeParams) (*ClusterSummaryScope, error) {
@@ -49,18 +90,23 @@ func NewClusterSummaryScope(params *ClusterSummaryScopeParams) (*ClusterSummaryS
 		return nil, errors.New("failed to generate new scope from nil ClusterSummary")
 	}
 
-	helper, err := patch.NewHelper(params.ClusterSummary, params.Client)
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to init patch helper")
-	}
-	return &ClusterSummaryScope{
+	s := &ClusterSummaryScope{
 		Logger:         params.Logger,
 		client:         params.Client,
 		Profile:        params.Profile,
 		ClusterSummary: params.ClusterSummary,
-		patchHelper:    helper,
 		controllerName: params.ControllerName,
-	}, nil
+	}
+
+	helper, err := patch.NewHelper(params.ClusterSummary, &rvCapturingClient{
+		Client: params.Client,
+		lastRV: &s.lastPatchedRV,
+	})
+	if err != nil {
+		return nil, errors.Wrap(err, "failed to init patch helper")
+	}
+	s.patchHelper = helper
+	return s, nil
 }
 
 // ClusterSummaryScope defines the basic context for an actuator to operate upon.
@@ -71,10 +117,17 @@ type ClusterSummaryScope struct {
 	Profile        client.Object
 	ClusterSummary *configv1beta1.ClusterSummary
 	controllerName string
+	lastPatchedRV  string
 
 	// stagedReferences holds, per feature, the ReferenceHashes computed together with a configuration hash
 	// but not yet recorded in the status. See StageReferenceHashes.
 	stagedReferences map[libsveltosv1beta1.FeatureID]stagedReferenceHashes
+}
+
+// LastPatchedResourceVersion returns the most recent ResourceVersion returned by the
+// API server from PatchObject/Close on this scope, or "" if no patch was sent.
+func (s *ClusterSummaryScope) LastPatchedResourceVersion() string {
+	return s.lastPatchedRV
 }
 
 // stagedReferenceHashes are the ReferenceHashes computed together with hash
@@ -189,6 +242,10 @@ func (s *ClusterSummaryScope) SetFeatureStatus(featureID libsveltosv1beta1.Featu
 		Status:              status,
 		Hash:                hash,
 		ConsecutiveFailures: consecutiveFailures,
+	}
+	if !s.IsContinuousWithDriftDetection() {
+		notDeployed := false
+		featureSummary.ResourceSummaryDeployed = &notDeployed
 	}
 	s.syncReferenceHashes(&featureSummary, nil)
 

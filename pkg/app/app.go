@@ -66,6 +66,7 @@ import (
 	"github.com/projectsveltos/addon-controller/controllers"
 	"github.com/projectsveltos/addon-controller/controllers/dependencymanager"
 	"github.com/projectsveltos/addon-controller/internal/telemetry"
+	"github.com/projectsveltos/addon-controller/pkg/fastdeployer"
 	sveltosotel "github.com/projectsveltos/addon-controller/pkg/otel"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	"github.com/projectsveltos/libsveltos/lib/clustercache"
@@ -117,8 +118,8 @@ var (
 )
 
 const (
-	defaultReconcilers  = 10
-	defaultWorkers      = 20
+	defaultReconcilers  = 20
+	defaultWorkers      = 40
 	defaulReportMode    = int(controllers.CollectFromManagementCluster)
 	mebibytes_bytes     = 1 << 20
 	gibibytes_per_bytes = 1 << 30
@@ -193,7 +194,9 @@ func Run() {
 		libsveltosv1beta1.ComponentAddonManager, ctrl.Log.WithName("log-setter"),
 		ctrl.GetConfigOrDie())
 
-	debug.SetMemoryLimit(gibibytes_per_bytes)
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(gibibytes_per_bytes)
+	}
 	go printMemUsage(ctx, ctrl.Log.WithName("memory-usage"))
 	controllers.NewLicenseManager()
 
@@ -336,7 +339,7 @@ func initFlags(fs *pflag.FlagSet) {
 		"Number of worker. Workers are used to deploy features in CAPI clusters")
 
 	fs.IntVar(&concurrentReconciles, "concurrent-reconciles", defaultReconcilers,
-		"concurrent reconciles is the maximum number of concurrent Reconciles which can be run. Defaults to 10")
+		fmt.Sprintf("concurrent reconciles is the maximum number of concurrent Reconciles which can be run. Defaults to %d", defaultReconcilers))
 
 	fs.StringVar(&version, "version", "", "current sveltos version")
 
@@ -356,12 +359,12 @@ func initFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&registry, "registry", "",
 		"Container registry for drift-detection images. Defaults to docker.io/ if empty.")
 
-	const defautlRestConfigQPS = 40
+	const defautlRestConfigQPS = 200
 	fs.Float32Var(&restConfigQPS, "kube-api-qps", defautlRestConfigQPS,
 		fmt.Sprintf("Maximum queries per second from the controller client to the management cluster Kubernetes API server. "+
 			"Defaults to %d", defautlRestConfigQPS))
 
-	const defaultRestConfigBurst = 120
+	const defaultRestConfigBurst = 400
 	fs.IntVar(&restConfigBurst, "kube-api-burst", defaultRestConfigBurst,
 		fmt.Sprintf("Maximum number of queries that should be allowed in one burst from the controller client to the "+
 			"management cluster Kubernetes API server. Default %d", defaultRestConfigBurst))
@@ -528,16 +531,26 @@ func isFluxInstalled(ctx context.Context, c client.Client) (bool, error) {
 }
 
 func capiWatchers(ctx context.Context, mgr ctrl.Manager, watchersForCAPI []watcherForCAPI, logger logr.Logger) {
-	const maxRetries = 20
+	const (
+		maxRetries   = 20
+		retryBackoff = 30 * time.Second
+	)
 	retries := 0
 	for {
 		capiPresent, err := isCAPIInstalled(ctx, mgr.GetClient(), logger)
 		if err != nil {
-			if retries < maxRetries {
+			backoff := time.Second
+			if retries >= maxRetries {
+				backoff = retryBackoff
+			} else {
 				logger.Info(fmt.Sprintf("failed to verify if CAPI is present: %v", err))
-				time.Sleep(time.Second)
 			}
 			retries++
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
 		} else {
 			if !capiPresent {
 				setupLog.V(logs.LogInfo).Info("CAPI currently not present. Starting CRD watcher")
@@ -560,16 +573,26 @@ func capiWatchers(ctx context.Context, mgr ctrl.Manager, watchersForCAPI []watch
 }
 
 func fluxWatchers(ctx context.Context, mgr ctrl.Manager, watchersForFlux []watcherForFlux, logger logr.Logger) {
-	const maxRetries = 20
+	const (
+		maxRetries   = 20
+		retryBackoff = 30 * time.Second
+	)
 	retries := 0
 	for {
 		fluxPresent, err := isFluxInstalled(ctx, mgr.GetClient())
 		if err != nil {
-			if retries < maxRetries {
+			backoff := time.Second
+			if retries >= maxRetries {
+				backoff = retryBackoff
+			} else {
 				logger.Info(fmt.Sprintf("failed to verify if Flux is present: %v", err))
-				time.Sleep(time.Second)
 			}
 			retries++
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
 		} else {
 			if !fluxPresent {
 				setupLog.V(logs.LogInfo).Info("Flux currently not present. Starting CRD watcher")
@@ -636,13 +659,14 @@ func getClusterProfileReconciler(mgr manager.Manager) *controllers.ClusterProfil
 }
 
 func getClusterSummaryReconciler(ctx context.Context, mgr manager.Manager) *controllers.ClusterSummaryReconciler {
-	var d deployer.DeployerInterface = deployer.GetClient(ctx, ctrl.Log.WithName("deployer"), mgr.GetClient(), workers)
+	fd := fastdeployer.New(ctx, ctrl.Log.WithName("deployer"), mgr.GetClient(), workers)
+	var d deployer.DeployerInterface = fd
 	if sveltosotel.Enabled() {
 		d = sveltosotel.WrapDeployer(d)
 	}
 	controllers.RegisterFeatures(d, setupLog)
 
-	return &controllers.ClusterSummaryReconciler{
+	reconciler := &controllers.ClusterSummaryReconciler{
 		Config:               mgr.GetConfig(),
 		Client:               mgr.GetClient(),
 		Scheme:               mgr.GetScheme(),
@@ -658,6 +682,8 @@ func getClusterSummaryReconciler(ctx context.Context, mgr manager.Manager) *cont
 		HealthErrorRetryTime: healthErrorRetryTime,
 		Logger:               ctrl.Log.WithName("clustersummaryreconciler"),
 	}
+	fd.SetOnComplete(reconciler.NotifyDeployerComplete)
+	return reconciler
 }
 
 func getSetReconciler(mgr manager.Manager) *controllers.SetReconciler {
@@ -815,6 +841,22 @@ func startControllersAndWatchers(ctx context.Context, mgr manager.Manager) {
 	watchersForCAPI = append(watchersForCAPI, clusterSummaryReconciler)
 	watchersForFlux = append(watchersForFlux, clusterSummaryReconciler)
 
+	// Pre-warm core informers once the cache starts so the first reconciliation does not
+	// pay lazy informer startup latency.
+	_ = mgr.Add(manager.RunnableFunc(func(runCtx context.Context) error {
+		for _, obj := range []client.Object{
+			&configv1beta1.ClusterConfiguration{},
+			&configv1beta1.ClusterReport{},
+			&corev1.ConfigMap{},
+			&corev1.Secret{},
+		} {
+			if _, informErr := mgr.GetCache().GetInformer(runCtx, obj); informErr != nil {
+				setupLog.V(logs.LogInfo).Info("failed to pre-warm informer", "error", informErr)
+			}
+		}
+		return nil
+	}))
+
 	startWatchers(ctx, mgr, watchersForCAPI, watchersForFlux)
 }
 
@@ -830,7 +872,6 @@ func printMemUsage(ctx context.Context, logger logr.Logger) {
 			logger.Info("stopping memory usage printer")
 			return
 		case <-ticker.C:
-			time.Sleep(time.Minute)
 			var m runtime.MemStats
 			runtime.ReadMemStats(&m)
 			// For info on each, see: /pkg/runtime/#MemStats

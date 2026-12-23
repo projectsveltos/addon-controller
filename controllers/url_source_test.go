@@ -24,17 +24,24 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 
 	"github.com/google/go-containerregistry/pkg/registry"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"helm.sh/helm/v4/pkg/cli"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"oras.land/oras-go/v2"
@@ -45,6 +52,7 @@ import (
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/cluster-api/util"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/go-logr/logr"
 
@@ -470,9 +478,127 @@ var _ = Describe("pullOCIArtifactLayers (self-signed TLS)", func() {
 	})
 })
 
+var _ = Describe("remote sources behind a proxy", Serial, func() {
+	// The certificate of an httptest server is valid for example.com.
+	const host = "example.com"
+	manifest := []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: proxied\n")
+
+	var (
+		proxied    atomic.Int32
+		cluster    *clusterv1.Cluster
+		caPEM      []byte
+		withCAFile remoteFetchOptions
+		skipVerify = remoteFetchOptions{insecureSkipTLSVerify: true}
+	)
+
+	BeforeEach(func() {
+		proxied.Store(0)
+
+		mux := http.NewServeMux()
+		mux.Handle("/v2/", registry.New())
+		mux.HandleFunc("/manifest.yaml", func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write(manifest)
+		})
+		server := httptest.NewTLSServer(mux)
+		DeferCleanup(server.Close)
+
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer GinkgoRecover()
+			Expect(r.Method).To(Equal(http.MethodConnect))
+			Expect(r.Host).To(Equal(host + ":443"))
+			proxied.Add(1)
+
+			upstream, err := net.Dial("tcp", server.Listener.Addr().String())
+			Expect(err).ToNot(HaveOccurred())
+			w.WriteHeader(http.StatusOK)
+			downstream, _, err := http.NewResponseController(w).Hijack()
+			Expect(err).ToNot(HaveOccurred())
+			go func() {
+				_, _ = io.Copy(upstream, downstream)
+				upstream.Close()
+			}()
+			_, _ = io.Copy(downstream, upstream)
+			downstream.Close()
+		}))
+		DeferCleanup(proxy.Close)
+
+		// The proxy environment variables are read only once per process.
+		proxyURL, err := url.Parse(proxy.URL)
+		Expect(err).ToNot(HaveOccurred())
+		original := http.DefaultTransport
+		transport := original.(*http.Transport).Clone()
+		transport.Proxy = http.ProxyURL(proxyURL)
+		http.DefaultTransport = transport
+		DeferCleanup(func() { http.DefaultTransport = original })
+
+		c := getManagementClusterClient()
+		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "proxy-" + util.RandomString(8)}}
+		Expect(c.Create(context.TODO(), ns)).To(Succeed())
+		cluster = &clusterv1.Cluster{ObjectMeta: metav1.ObjectMeta{Namespace: ns.Name, Name: "workload"}}
+		Expect(c.Create(context.TODO(), cluster)).To(Succeed())
+		// Wait for the cluster to be visible through the (cached) management cluster client
+		Eventually(func() error {
+			return c.Get(context.TODO(), client.ObjectKeyFromObject(cluster), &clusterv1.Cluster{})
+		}, "10s", "100ms").Should(Succeed())
+
+		caPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+		secret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: ns.Name, Name: "ca"},
+			Type:       libsveltosv1beta1.ClusterProfileSecretType,
+			Data:       map[string][]byte{"caFile": caPEM},
+		}
+		withCAFile = remoteFetchOptions{
+			secretRef:    &corev1.SecretReference{Name: secret.Name},
+			secretReader: fake.NewClientBuilder().WithObjects(secret).Build(),
+		}
+
+		remoteRepo, err := orasremote.NewRepository(host + "/unit/proxied:v1")
+		Expect(err).ToNot(HaveOccurred())
+		remoteRepo.Client = server.Client()
+		pushOCIArtifact(remoteRepo, "v1", manifest)
+	})
+
+	DescribeTable("fetches the content through the proxy",
+		func(rawURL string, opts *remoteFetchOptions) {
+			got, err := fetchContent(context.TODO(), rawURL, *opts, cluster.Namespace, cluster.Name,
+				libsveltosv1beta1.ClusterTypeCapi, logr.Discard())
+			Expect(err).ToNot(HaveOccurred())
+			Expect(got).To(Equal(manifest))
+			Expect(proxied.Load()).To(BeNumerically(">", 0))
+		},
+		Entry("https URL with a caFile", "https://"+host+"/manifest.yaml", &withCAFile),
+		Entry("https URL with InsecureSkipTLSVerify", "https://"+host+"/manifest.yaml", &skipVerify),
+		Entry("oci URL with a caFile", "oci://"+host+"/unit/proxied:v1", &withCAFile),
+		Entry("oci URL with InsecureSkipTLSVerify", "oci://"+host+"/unit/proxied:v1", &skipVerify),
+	)
+
+	It("connects to the Helm registry through the proxy", func() {
+		caFile := filepath.Join(GinkgoT().TempDir(), "ca.crt")
+		Expect(os.WriteFile(caFile, caPEM, 0o600)).To(Succeed())
+
+		registryClient, err := newRegistryClientWithTLS("", "", caFile, false, cli.New())
+		Expect(err).ToNot(HaveOccurred())
+		_, err = registryClient.Resolve(host + "/unit/proxied:v1")
+		Expect(err).ToNot(HaveOccurred())
+		Expect(proxied.Load()).To(BeNumerically(">", 0))
+	})
+
+	It("closes idle connections", func() {
+		Expect(newTransportWithTLS(&tls.Config{}).IdleConnTimeout).To(BeNumerically(">", 0))
+	})
+})
+
 // pushPlainOCIArtifact pushes a single-layer artifact holding layerContent to
 // host/repository:tag on a plain-HTTP OCI registry.
 func pushPlainOCIArtifact(host, repository, tag string, layerContent []byte) {
+	remoteRepo, err := orasremote.NewRepository(fmt.Sprintf("%s/%s:%s", host, repository, tag))
+	Expect(err).ToNot(HaveOccurred())
+	remoteRepo.PlainHTTP = true
+	pushOCIArtifact(remoteRepo, tag, layerContent)
+}
+
+// pushOCIArtifact pushes a single-layer artifact holding layerContent to remoteRepo.
+func pushOCIArtifact(remoteRepo *orasremote.Repository, tag string, layerContent []byte) {
 	store := memory.New()
 	layerDesc := content.NewDescriptorFromBytes("application/vnd.projectsveltos.yaml", layerContent)
 	Expect(store.Push(context.TODO(), layerDesc, bytes.NewReader(layerContent))).To(Succeed())
@@ -481,10 +607,6 @@ func pushPlainOCIArtifact(host, repository, tag string, layerContent []byte) {
 		"application/vnd.projectsveltos.manifest", oras.PackManifestOptions{Layers: []ocispec.Descriptor{layerDesc}})
 	Expect(err).ToNot(HaveOccurred())
 	Expect(store.Tag(context.TODO(), manifestDesc, tag)).To(Succeed())
-
-	remoteRepo, err := orasremote.NewRepository(fmt.Sprintf("%s/%s:%s", host, repository, tag))
-	Expect(err).ToNot(HaveOccurred())
-	remoteRepo.PlainHTTP = true
 
 	_, err = oras.Copy(context.TODO(), store, tag, remoteRepo, tag, oras.CopyOptions{})
 	Expect(err).ToNot(HaveOccurred())

@@ -595,15 +595,6 @@ func deployUnstructuredPolicies(ctx context.Context, deployingToMgmtCluster bool
 		resource, policyHash := deployer.GetResource(policy, deployer.HasIgnoreConfigurationDriftAnnotation(policy),
 			referencedObject, profile, profileTier, referenceTier, string(featureID), logger)
 
-		if !skipNamespaceCreation {
-			// If policy is namespaced, create namespace if not already existing
-			err = deployer.CreateNamespace(ctx, destClient, clusterSummary.Spec.ClusterProfileSpec.SyncMode == configv1beta1.SyncModeDryRun,
-				policy.GetNamespace())
-			if err != nil {
-				return nil, fmt.Errorf("%s: %w", errorPrefix, err)
-			}
-		}
-
 		dr, err := getDynamicResourceInterface(ctx, deployingToMgmtCluster, destConfig, clusterSummary,
 			policy.GroupVersionKind(), policy.GetNamespace(), logger)
 		if err != nil {
@@ -658,17 +649,8 @@ func deployUnstructuredPolicies(ctx context.Context, deployingToMgmtCluster bool
 			}
 		}
 
-		updatedPolicy, err := deployer.UpdateResource(
-			ctx,
-			dr,
-			clusterSummary.Spec.ClusterProfileSpec.SyncMode == configv1beta1.SyncModeContinuousWithDriftDetection,
-			clusterSummary.Spec.ClusterProfileSpec.SyncMode == configv1beta1.SyncModeDryRun,
-			forceRecreate,
-			clusterSummary.Spec.ClusterProfileSpec.DriftExclusions,
-			policy,
-			subresources,
-			logger,
-		)
+		updatedPolicy, err := updateResourceCreatingNamespace(ctx, destClient, dr, clusterSummary, forceRecreate,
+			skipNamespaceCreation, policy, subresources, logger)
 		if updatedPolicy != nil {
 			resource.LastAppliedTime = &metav1.Time{Time: time.Now()}
 			reports = append(reports, *deployer.GenerateResourceReport(policyHash, resourceInfo, updatedPolicy, resource))
@@ -688,6 +670,79 @@ func deployUnstructuredPolicies(ctx context.Context, deployingToMgmtCluster bool
 
 	return reports, deployer.HandleDeployUnstructuredErrors(conflictErrorMsg, errorMsg,
 		clusterSummary.Spec.ClusterProfileSpec.SyncMode == configv1beta1.SyncModeDryRun)
+}
+
+// updateResourceCreatingNamespace applies policy. The namespace of policy is not looked at beforehand:
+// when the API server reports it does not exist, the namespace is created and policy is applied once more.
+// This way, when the namespace exists, which is the common case, no request is spent on it.
+// The namespace is never created in DryRun mode or when skipNamespaceCreation is set: the error is returned.
+func updateResourceCreatingNamespace(ctx context.Context, destClient client.Client, dr dynamic.ResourceInterface,
+	clusterSummary *configv1beta1.ClusterSummary, forceRecreate, skipNamespaceCreation bool,
+	policy *unstructured.Unstructured, subresources []string, logger logr.Logger,
+) (*unstructured.Unstructured, error) {
+
+	isDryRun := clusterSummary.Spec.ClusterProfileSpec.SyncMode == configv1beta1.SyncModeDryRun
+
+	update := func() (*unstructured.Unstructured, error) {
+		return deployer.UpdateResource(
+			ctx,
+			dr,
+			clusterSummary.Spec.ClusterProfileSpec.SyncMode == configv1beta1.SyncModeContinuousWithDriftDetection,
+			isDryRun,
+			forceRecreate,
+			clusterSummary.Spec.ClusterProfileSpec.DriftExclusions,
+			policy,
+			subresources,
+			logger,
+		)
+	}
+
+	updatedPolicy, err := update()
+	if err == nil || skipNamespaceCreation || isDryRun || !isNamespaceNotFound(err, policy.GetNamespace()) {
+		return updatedPolicy, err
+	}
+
+	logger.V(logs.LogDebug).Info(fmt.Sprintf("namespace %s does not exist. Creating it", policy.GetNamespace()))
+	if err := createNamespace(ctx, destClient, policy.GetNamespace()); err != nil {
+		return nil, err
+	}
+
+	return update()
+}
+
+// isNamespaceNotFound returns true if err says namespace does not exist.
+// A NotFound error alone is not enough: it is also what the API server returns when the object itself
+// does not exist. The kind of resource the error is about tells them apart.
+// A namespace which is being terminated is a different error (Forbidden), and it is not matched here.
+func isNamespaceNotFound(err error, namespace string) bool {
+	if namespace == "" || !apierrors.IsNotFound(err) {
+		return false
+	}
+
+	var apiStatus apierrors.APIStatus
+	if !errors.As(err, &apiStatus) {
+		return false
+	}
+
+	details := apiStatus.Status().Details
+	return details != nil && details.Kind == "namespaces" && details.Name == namespace
+}
+
+// createNamespace creates the namespace. It is not an error if the namespace was created in the meantime,
+// for instance by another worker deploying to the same cluster.
+func createNamespace(ctx context.Context, destClient client.Client, namespace string) error {
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: namespace,
+		},
+	}
+
+	err := destClient.Create(ctx, ns)
+	if err != nil && !apierrors.IsAlreadyExists(err) {
+		return fmt.Errorf("failed to create namespace %s: %w", namespace, err)
+	}
+
+	return nil
 }
 
 // recordResourceApplyError appends a ResourceReport documenting a resource's apply failure when in DryRun

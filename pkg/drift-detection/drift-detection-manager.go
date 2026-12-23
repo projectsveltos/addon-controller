@@ -146,7 +146,7 @@ spec:
         - --cluster-type=
         - --current-cluster=managed-cluster
         - --run-mode=do-not-send-updates
-        - --version=v1.19.0
+        - --version=main
         - --watch-namespaces=
         command:
         - /manager
@@ -163,7 +163,7 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: metadata.namespace
-        image: docker.io/projectsveltos/drift-detection-manager@sha256:c188124d31b5a499834f744dcde08aa7bb02f8e73debd40cf883d9935c69e7f4
+        image: docker.io/projectsveltos/drift-detection-manager@sha256:c0113e8c2bd0b430703e8f9585e5e1f6f75c1aeb1b5a351206d0b742c54a3e4b
         livenessProbe:
           failureThreshold: 3
           httpGet:

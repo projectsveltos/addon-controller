@@ -3066,9 +3066,7 @@ func newRegistryClientWithTLS(certFile, keyFile, caFile string, insecureSkipTLSv
 	}
 
 	httpClient := &http.Client{
-		Transport: &http.Transport{
-			TLSClientConfig: tlsCfg,
-		},
+		Transport: newTransportWithTLS(tlsCfg),
 	}
 
 	opts := []registry.ClientOption{

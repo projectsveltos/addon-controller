@@ -94,6 +94,15 @@ func instantiateRemoteURL(ctx context.Context, rawURL, clusterNamespace, cluster
 		clusterNamespace, clusterName, rawURL, clusterType)
 }
 
+// newTransportWithTLS returns a copy of http.DefaultTransport that uses tlsConfig.
+// A bare http.Transport would ignore the proxy environment variables and never close
+// its idle connections.
+func newTransportWithTLS(tlsConfig *tls.Config) *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = tlsConfig
+	return transport
+}
+
 // fetchURL retrieves the raw content from rawURL.
 // If opts.secretRef is non-nil, the referenced Secret is read for optional auth
 // credentials (keys: "token", "username"+"password", "caFile").
@@ -147,13 +156,10 @@ func fetchURL(ctx context.Context, rawURL string, opts remoteFetchOptions,
 
 	switch {
 	case caPool != nil:
-		transport = &http.Transport{
-			TLSClientConfig: &tls.Config{RootCAs: caPool},
-		}
+		transport = newTransportWithTLS(&tls.Config{RootCAs: caPool})
 	case opts.insecureSkipTLSVerify:
-		transport = &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // explicit opt-in via RemoteURL.InsecureSkipTLSVerify
-		}
+		transport = newTransportWithTLS(
+			&tls.Config{InsecureSkipVerify: true}) //nolint:gosec // explicit opt-in via RemoteURL.InsecureSkipTLSVerify
 	}
 
 	httpClient := &http.Client{
@@ -293,15 +299,12 @@ func buildOCIAuthClient(ctx context.Context, rawURL, registryHost string, opts r
 	switch {
 	case caPool != nil:
 		authClient.Client = &http.Client{
-			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{RootCAs: caPool},
-			},
+			Transport: newTransportWithTLS(&tls.Config{RootCAs: caPool}),
 		}
 	case opts.insecureSkipTLSVerify:
 		authClient.Client = &http.Client{
-			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // explicit opt-in via RemoteURL.InsecureSkipTLSVerify
-			},
+			Transport: newTransportWithTLS(
+				&tls.Config{InsecureSkipVerify: true}), //nolint:gosec // explicit opt-in via RemoteURL.InsecureSkipTLSVerify
 		}
 	}
 

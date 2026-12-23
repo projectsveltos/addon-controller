@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 
 	"github.com/google/go-containerregistry/pkg/registry"
@@ -267,6 +268,11 @@ var _ = Describe("fetchContent (http/https)", func() {
 })
 
 var _ = Describe("pullOCIArtifactLayers (plain HTTP)", func() {
+	const (
+		kustomizationFileName = "kustomization.yaml"
+		kustomizationContent  = "resources:\n- configmap.yaml\n"
+	)
+
 	var logger logr.Logger
 
 	BeforeEach(func() {
@@ -358,6 +364,34 @@ var _ = Describe("pullOCIArtifactLayers (plain HTTP)", func() {
 			string(buildTar(map[string]string{
 				"second.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: second\n"}))),
 	)
+
+	It("fetchContentToDir extracts every tar and tar.gz layer into the same directory", func() {
+		ociURL, cleanup := servePlainOCIRegistry("tar-layers",
+			buildTar(map[string]string{kustomizationFileName: kustomizationContent}),
+			gzipBytes(buildTar(map[string]string{"configmap.yaml": "kind: ConfigMap\n"})))
+		defer cleanup()
+
+		destDir := GinkgoT().TempDir()
+		Expect(fetchContentToDir(context.TODO(), ociURL, remoteFetchOptions{plainHTTP: true},
+			"", "", libsveltosv1beta1.ClusterTypeCapi, destDir, logger)).To(Succeed())
+
+		Expect(filepath.Join(destDir, kustomizationFileName)).To(BeARegularFile())
+		Expect(filepath.Join(destDir, "configmap.yaml")).To(BeARegularFile())
+	})
+
+	It("fetchContentToDir tells that a layer holding a single file is not supported", func() {
+		ociURL, cleanup := servePlainOCIRegistry("raw-layer",
+			buildTar(map[string]string{kustomizationFileName: kustomizationContent}),
+			[]byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: raw\n"))
+		defer cleanup()
+
+		err := fetchContentToDir(context.TODO(), ociURL, remoteFetchOptions{plainHTTP: true},
+			"", "", libsveltosv1beta1.ClusterTypeCapi, GinkgoT().TempDir(), logger)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("layer 2 of " + ociURL + " is not a tar or tar.gz archive"))
+		Expect(err.Error()).To(ContainSubstring("flux push artifact"))
+		Expect(err.Error()).To(ContainSubstring("oras push"))
+	})
 
 	It("fails without PlainHTTP against a plain-HTTP registry", func() {
 		layerContent := []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: oci-plain-http\n")
@@ -590,4 +624,19 @@ var _ = Describe("RemoteURL templating", func() {
 		Expect(err).ToNot(HaveOccurred())
 		Expect(hash).To(BeEmpty())
 	})
+})
+
+var _ = Describe("isTarArchive", func() {
+	tarArchive := buildTar(map[string]string{"manifest.yaml": "a: b\n"})
+
+	DescribeTable("tells a tar archive from other content", func(raw []byte, expected bool) {
+		Expect(isTarArchive(raw)).To(Equal(expected))
+	},
+		Entry("a tar archive", tarArchive, true),
+		Entry("a gzip-compressed tar archive", gzipBytes(tarArchive), true),
+		Entry("a tar archive without entries", buildTar(map[string]string{}), true),
+		Entry("a YAML file", []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: a\n"), false),
+		Entry("a YAML file without a final newline", []byte("a: b"), false),
+		Entry("a JSON file", []byte(`{"apiVersion":"v1","kind":"ConfigMap"}`), false),
+	)
 })

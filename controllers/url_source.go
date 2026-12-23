@@ -24,6 +24,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -452,6 +453,17 @@ func isGzip(raw []byte) bool {
 	return bytes.HasPrefix(raw, gzipMagicBytes)
 }
 
+// isTarArchive reports whether raw looks like a tar archive, gzip-compressed or not.
+// A gzip stream is assumed to hold a tar: if it does not, extraction reports the problem.
+// An archive without entries is a valid tar.
+func isTarArchive(raw []byte) bool {
+	if isGzip(raw) {
+		return true
+	}
+	_, err := tar.NewReader(bytes.NewReader(raw)).Next()
+	return err == nil || errors.Is(err, io.EOF)
+}
+
 // isSkippableTarEntry reports whether a tar entry is not real archive
 // content and should never be extracted or read, regardless of its name's
 // extension:
@@ -609,6 +621,12 @@ func fetchContentToDir(ctx context.Context, rawURL string, opts remoteFetchOptio
 			return err
 		}
 		for i, raw := range layers {
+			if !isTarArchive(raw) {
+				return fmt.Errorf("layer %d of %s is not a tar or tar.gz archive: kustomizationRefs need the "+
+					"Kustomize directory packaged as an archive, for example with \"flux push artifact\" or by "+
+					"running \"oras push\" on a directory. A layer holding a single file is not supported",
+					i+1, rawURL)
+			}
 			if err := extractTarGzBytes(raw, destDir, i); err != nil {
 				return fmt.Errorf("failed to extract OCI layer from %s: %w", rawURL, err)
 			}

@@ -877,7 +877,12 @@ spec:
                                   "http://" or "https://" — HTTP/HTTPS endpoint serving a gzipped tarball
                                                             (.tar.gz) of the Kustomize directory
                                   "oci://"                — OCI registry artifact whose layers are extracted
-                                                            the same way, preserving the directory tree
+                                                            the same way, preserving the directory tree.
+                                                            Every layer must be a tar or tar.gz archive, as
+                                                            produced by "flux push artifact" or by "oras push"
+                                                            on a directory. A layer holding a single file (what
+                                                            "oras push" creates for each file listed on its
+                                                            command line) is not supported.
                                 URL can be expressed as a template and instantiated using any cluster field,
                                 so a single profile can fetch different content for each matching cluster,
                                 e.g. "oci://registry.example/space/app-{{ .Cluster.metadata.name }}:latest".

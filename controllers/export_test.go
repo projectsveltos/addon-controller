@@ -636,6 +636,7 @@ func (k *keyedLock) Lock(ctx context.Context, key string) (unlock func(), err er
 
 var (
 	GetManagedClusterServiceAccountNamespace = getManagedClusterServiceAccountNamespace
+	GetDynamicResourceInterface              = getDynamicResourceInterface
 )
 
 // TestWatcherManager exposes an isolated watcher manager for tests.

@@ -1222,7 +1222,9 @@ func deployKustomizeResources(ctx context.Context, c client.Client, remoteRestCo
 			dCtx.clusterSummary.Name, string(libsveltosv1beta1.FeatureKustomize), bundleResources, false, logger, setters...)
 	}
 
-	remoteClient, err := client.New(remoteRestConfig, client.Options{})
+	remoteClient, err := clustercache.GetManager().GetKubernetesClient(ctx, getManagementClusterClient(),
+		dCtx.clusterSummary.Spec.ClusterNamespace, dCtx.clusterSummary.Spec.ClusterName,
+		adminNamespace, adminName, dCtx.clusterSummary.Spec.ClusterType, logger)
 	if err != nil {
 		return nil, nil, err
 	}

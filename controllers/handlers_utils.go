@@ -604,7 +604,8 @@ func deployUnstructuredPolicies(ctx context.Context, deployingToMgmtCluster bool
 			}
 		}
 
-		dr, err := k8s_utils.GetDynamicResourceInterface(destConfig, policy.GroupVersionKind(), policy.GetNamespace())
+		dr, err := getDynamicResourceInterface(ctx, deployingToMgmtCluster, destConfig, clusterSummary,
+			policy.GroupVersionKind(), policy.GetNamespace(), logger)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", errorPrefix, err)
 		}
@@ -1399,6 +1400,70 @@ func isManagedClusterDeleted(ctx context.Context, isMgmtCluster bool, clusterSum
 	return false, nil
 }
 
+func getDynamicResourceInterface(ctx context.Context, deployingToMgmtCluster bool, destConfig *rest.Config,
+	clusterSummary *configv1beta1.ClusterSummary, gvk schema.GroupVersionKind, namespace string,
+	logger logr.Logger) (dynamic.ResourceInterface, error) {
+
+	if deployingToMgmtCluster || clusterSummary == nil {
+		return k8s_utils.GetDynamicResourceInterface(destConfig, gvk, namespace)
+	}
+
+	adminNamespace, adminName := getClusterSummaryAdmin(clusterSummary)
+	return clustercache.GetManager().GetDynamicResourceInterface(ctx, getManagementClusterClient(),
+		clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName, adminNamespace, adminName,
+		clusterSummary.Spec.ClusterType, gvk, namespace, logger)
+}
+
+func getMapperAndDynamicClient(ctx context.Context, isMgmtCluster bool, localConfig, remoteConfig *rest.Config,
+	clusterSummary *configv1beta1.ClusterSummary, logger logr.Logger,
+) (meta.RESTMapper, dynamic.Interface, bool, error) {
+
+	adminNamespace, adminName := getClusterSummaryAdmin(clusterSummary)
+	if !isMgmtCluster && adminName == "" {
+		cacheMgr := clustercache.GetManager()
+		mapper, err := cacheMgr.GetMapper(ctx, getManagementClusterClient(),
+			clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
+			clusterSummary.Spec.ClusterType, logger)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		dynClient, err := cacheMgr.GetDynamicClient(ctx, getManagementClusterClient(),
+			clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
+			adminNamespace, adminName, clusterSummary.Spec.ClusterType, logger)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		return mapper, dynClient, true, nil
+	}
+
+	dc, err := discovery.NewDiscoveryClientForConfig(localConfig)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	groupResources, err := restmapper.GetAPIGroupResources(dc)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	mapper := restmapper.NewDiscoveryRESTMapper(groupResources)
+
+	// Keep remoteConfig (not the tenant-impersonated localConfig) for the dynamic client,
+	// matching listDeployedResources which performs a cluster-wide List while localClient
+	// enforces tenant permissions on Delete.
+	d, err := dynamic.NewForConfig(remoteConfig)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	return mapper, d, false, nil
+}
+
+func resetManagedDiscoveryMapper(clusterSummary *configv1beta1.ClusterSummary) {
+	cacheMgr := clustercache.GetManager()
+	cacheMgr.InvalidateDiscoveryClient(clusterSummary.Spec.ClusterNamespace,
+		clusterSummary.Spec.ClusterName, clusterSummary.Spec.ClusterType)
+	cacheMgr.ResetMapper(clusterSummary.Spec.ClusterNamespace,
+		clusterSummary.Spec.ClusterName, clusterSummary.Spec.ClusterType)
+}
+
 func setupRemoteConfigAndClient(isMgmtCluster bool, remoteConfig *rest.Config, remoteClient client.Client,
 	clusterSummary *configv1beta1.ClusterSummary) (*rest.Config, client.Client, error) {
 
@@ -1432,14 +1497,11 @@ func processDeployedGVKs(ctx context.Context, isMgmtCluster bool, remoteConfig *
 		return nil, err
 	}
 
-	dc := discovery.NewDiscoveryClientForConfigOrDie(localConfig)
-	groupResources, err := restmapper.GetAPIGroupResources(dc)
+	mapper, d, isCachedMapper, err := getMapperAndDynamicClient(ctx, isMgmtCluster, localConfig, remoteConfig,
+		clusterSummary, logger)
 	if err != nil {
 		return nil, err
 	}
-	mapper := restmapper.NewDiscoveryRESTMapper(groupResources)
-
-	d := dynamic.NewForConfigOrDie(remoteConfig)
 
 	labelSelector := metav1.LabelSelector{
 		MatchLabels: map[string]string{deployer.ReasonLabel: string(featureID)},
@@ -1468,6 +1530,10 @@ func processDeployedGVKs(ctx context.Context, isMgmtCluster bool, remoteConfig *
 		// TODO: move this to separate method
 		logger.V(logs.LogDebug).Info(fmt.Sprintf("removing stale resources for GVK %s", deployedGVKs[i].String()))
 		mapping, err := mapper.RESTMapping(deployedGVKs[i].GroupKind(), deployedGVKs[i].Version)
+		if err != nil && isCachedMapper && meta.IsNoMatchError(err) {
+			resetManagedDiscoveryMapper(clusterSummary)
+			mapping, err = mapper.RESTMapping(deployedGVKs[i].GroupKind(), deployedGVKs[i].Version)
+		}
 		if err != nil {
 			// if CRDs does not exist anymore, ignore error. No instances of
 			// such CRD can be left anyway.

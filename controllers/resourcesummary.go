@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -397,7 +398,7 @@ func deployDriftDetectionManagerInManagedCluster(ctx context.Context,
 		clusterName, mode, clusterType, watchNamespaces)
 
 	return deployDriftDetectionManagerResources(ctx, remoteRestConfig, clusterNamespace, clusterName,
-		applicant, featureID, driftDetectionManagerYAML, nil, patches, logger)
+		clusterType, false, applicant, featureID, driftDetectionManagerYAML, nil, patches, logger)
 }
 
 // deployDriftDetectionManagerInManagementCluster deploys drift-detection-manager in the management cluster
@@ -449,8 +450,8 @@ func deployDriftDetectionManagerInManagementCluster(ctx context.Context, restCon
 	}
 
 	driftDetectionManagerYAML = strings.ReplaceAll(driftDetectionManagerYAML, "$NAME", name)
-	return deployDriftDetectionManagerResources(ctx, restConfig, clusterNamespace, clusterName, "", "",
-		driftDetectionManagerYAML, lbls, patches, logger)
+	return deployDriftDetectionManagerResources(ctx, restConfig, clusterNamespace, clusterName,
+		clusterType, true, "", "", driftDetectionManagerYAML, lbls, patches, logger)
 }
 
 var (
@@ -496,9 +497,10 @@ func (k *keyedLock) lock(ctx context.Context, key string) (unlock func(), err er
 }
 
 // deployDriftDetectionManagerResources handles drift-detection-component deployment.
-// The restConfig parameter indicates whether to deploy to the management or managed cluster.
+// deployToMgmtCluster indicates whether to target the management cluster or the managed cluster.
 func deployDriftDetectionManagerResources(ctx context.Context, restConfig *rest.Config,
-	clusterNamespace, clusterName, applicant, featureID, driftDetectionManagerYAML string,
+	clusterNamespace, clusterName string, clusterType libsveltosv1beta1.ClusterType, deployToMgmtCluster bool,
+	applicant, featureID, driftDetectionManagerYAML string,
 	lbls map[string]string, patches []libsveltosv1beta1.Patch, logger logr.Logger) error {
 
 	resources := make(map[string][]unstructured.Unstructured)
@@ -558,8 +560,14 @@ func deployDriftDetectionManagerResources(ctx context.Context, restConfig *rest.
 		// This means SveltosCluster is in pull mode
 		if restConfig == nil {
 			resources[index] = append(resources[index], convertPointerSliceToValueSlice(referencedUnstructured)...)
-		} else {
+		} else if deployToMgmtCluster {
 			err = deployUnstructuredResources(ctx, restConfig, referencedUnstructured, logger)
+			if err != nil {
+				return err
+			}
+		} else {
+			err = deployUnstructuredResourcesToManagedCluster(ctx, clusterNamespace, clusterName,
+				clusterType, referencedUnstructured, logger)
 			if err != nil {
 				return err
 			}
@@ -581,10 +589,33 @@ func deployDriftDetectionManagerResources(ctx context.Context, restConfig *rest.
 func deployUnstructuredResources(ctx context.Context, restConfig *rest.Config,
 	referencedUnstructured []*unstructured.Unstructured, logger logr.Logger) error {
 
+	return deployUnstructuredResourcesWithResolver(ctx, referencedUnstructured,
+		func(policy *unstructured.Unstructured) (dynamic.ResourceInterface, error) {
+			return k8s_utils.GetDynamicResourceInterface(restConfig, policy.GroupVersionKind(), policy.GetNamespace())
+		}, logger)
+}
+
+func deployUnstructuredResourcesToManagedCluster(ctx context.Context,
+	clusterNamespace, clusterName string, clusterType libsveltosv1beta1.ClusterType,
+	referencedUnstructured []*unstructured.Unstructured, logger logr.Logger) error {
+
+	return deployUnstructuredResourcesWithResolver(ctx, referencedUnstructured,
+		func(policy *unstructured.Unstructured) (dynamic.ResourceInterface, error) {
+			return clustercache.GetManager().GetDynamicResourceInterface(ctx, getManagementClusterClient(),
+				clusterNamespace, clusterName, "", "", clusterType,
+				policy.GroupVersionKind(), policy.GetNamespace(), logger)
+		}, logger)
+}
+
+func deployUnstructuredResourcesWithResolver(ctx context.Context,
+	referencedUnstructured []*unstructured.Unstructured,
+	getDR func(policy *unstructured.Unstructured) (dynamic.ResourceInterface, error),
+	logger logr.Logger) error {
+
 	for i := range referencedUnstructured {
 		policy := referencedUnstructured[i]
 
-		dr, err := k8s_utils.GetDynamicResourceInterface(restConfig, policy.GroupVersionKind(), policy.GetNamespace())
+		dr, err := getDR(policy)
 		if err != nil {
 			logger.V(logs.LogInfo).Info(fmt.Sprintf("failed to get dynamic client: %v", err))
 			return err

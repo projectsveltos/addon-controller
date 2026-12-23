@@ -366,12 +366,12 @@ func initFlags(fs *pflag.FlagSet) {
 		fmt.Sprintf("Maximum number of queries that should be allowed in one burst from the controller client to the "+
 			"management cluster Kubernetes API server. Default %d", defaultRestConfigBurst))
 
-	const defaultManagedClusterRestConfigQPS = 20
+	const defaultManagedClusterRestConfigQPS = 40
 	fs.Float32Var(&managedClusterQPS, "managed-cluster-kube-api-qps", defaultManagedClusterRestConfigQPS,
 		fmt.Sprintf("Maximum queries per second from the controller client to the Kubernetes API server of each managed cluster. "+
 			"Defaults to %d", defaultManagedClusterRestConfigQPS))
 
-	const defaultManagedClusterRestConfigBurst = 60
+	const defaultManagedClusterRestConfigBurst = 120
 	fs.IntVar(&managedClusterBurst, "managed-cluster-kube-api-burst", defaultManagedClusterRestConfigBurst,
 		fmt.Sprintf("Maximum number of queries that should be allowed in one burst from the controller client to the "+
 			"Kubernetes API server of each managed cluster. Default %d", defaultManagedClusterRestConfigBurst))

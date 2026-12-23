@@ -24,6 +24,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -52,6 +53,9 @@ const (
 	urlSourceKind      = "URL"
 	urlFetchTimeout    = 30 * time.Second
 	defaultURLInterval = 5 * time.Minute
+
+	// yamlDocumentSeparator is written between manifests read from different files or layers.
+	yamlDocumentSeparator = "\n---\n"
 )
 
 // remoteFetchOptions groups the options shared by every function that fetches
@@ -216,7 +220,7 @@ func fetchContent(ctx context.Context, rawURL string, opts remoteFetchOptions,
 // `flux push artifact`), an uncompressed tar, or a raw YAML/JSON blob;
 // gzip-compressed layers are decompressed before the tar is read. All
 // .yaml/.yml/.json files found across all layers (or the raw blob itself)
-// are concatenated and returned.
+// are concatenated, as separate YAML documents, and returned.
 // Supported Secret keys: "token" (pre-obtained bearer token), "username"+"password" (basic auth
 // exchanged for a registry token), "caFile" (PEM CA for TLS verification).
 // The secretRef Name and Namespace support Go templating against the target cluster.
@@ -235,6 +239,15 @@ func fetchOCI(ctx context.Context, rawURL string, opts remoteFetchOptions,
 		content, err := extractYAMLFromLayer(raw, rawURL, logger)
 		if err != nil {
 			return nil, err
+		}
+		if len(content) == 0 {
+			continue
+		}
+		if buf.Len() > 0 && !bytes.HasSuffix(buf.Bytes(), []byte(yamlDocumentSeparator)) {
+			// Unlike the content of a tar layer, a raw layer does not end with a document
+			// separator, and possibly not even with a newline. Without one, its last document
+			// and the first document of this layer would be read as a single document.
+			buf.WriteString(yamlDocumentSeparator)
 		}
 		buf.Write(content)
 	}
@@ -420,7 +433,7 @@ func extractYAMLFromLayer(raw []byte, rawURL string, logger logr.Logger) ([]byte
 					hdr.Name, rawURL, err)
 			}
 			buf.Write(content)
-			buf.WriteString("\n---\n")
+			buf.WriteString(yamlDocumentSeparator)
 		}
 		hdr, err = tr.Next()
 		if err == io.EOF {
@@ -441,6 +454,17 @@ var (
 // isGzip reports whether raw starts with the gzip magic bytes.
 func isGzip(raw []byte) bool {
 	return bytes.HasPrefix(raw, gzipMagicBytes)
+}
+
+// isTarArchive reports whether raw looks like a tar archive, gzip-compressed or not.
+// A gzip stream is assumed to hold a tar: if it does not, extraction reports the problem.
+// An archive without entries is a valid tar.
+func isTarArchive(raw []byte) bool {
+	if isGzip(raw) {
+		return true
+	}
+	_, err := tar.NewReader(bytes.NewReader(raw)).Next()
+	return err == nil || errors.Is(err, io.EOF)
 }
 
 // isSkippableTarEntry reports whether a tar entry is not real archive
@@ -600,6 +624,12 @@ func fetchContentToDir(ctx context.Context, rawURL string, opts remoteFetchOptio
 			return err
 		}
 		for i, raw := range layers {
+			if !isTarArchive(raw) {
+				return fmt.Errorf("layer %d of %s is not a tar or tar.gz archive: kustomizationRefs need the "+
+					"Kustomize directory packaged as an archive, for example with \"flux push artifact\" or by "+
+					"running \"oras push\" on a directory. A layer holding a single file is not supported",
+					i+1, rawURL)
+			}
 			if err := extractTarGzBytes(raw, destDir, i); err != nil {
 				return fmt.Errorf("failed to extract OCI layer from %s: %w", rawURL, err)
 			}

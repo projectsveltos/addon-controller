@@ -1222,7 +1222,9 @@ func deployKustomizeResources(ctx context.Context, c client.Client, remoteRestCo
 			dCtx.clusterSummary.Name, string(libsveltosv1beta1.FeatureKustomize), bundleResources, false, logger, setters...)
 	}
 
-	remoteClient, err := client.New(remoteRestConfig, client.Options{})
+	remoteClient, err := clustercache.GetManager().GetKubernetesClient(ctx, getManagementClusterClient(),
+		dCtx.clusterSummary.Spec.ClusterNamespace, dCtx.clusterSummary.Spec.ClusterName,
+		adminNamespace, adminName, dCtx.clusterSummary.Spec.ClusterType, logger)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1434,7 +1436,10 @@ func extractTarGz(src, dest string) error {
 		}
 
 		target := filepath.Join(dest, filepath.Clean(header.Name))
-		if !strings.HasPrefix(target, dest) {
+		// The separator matters: without it a sibling directory sharing dest as a name prefix
+		// (e.g. /tmp/abcd for dest /tmp/abc) would be accepted.
+		cleanDest := filepath.Clean(dest)
+		if target != cleanDest && !strings.HasPrefix(target, cleanDest+string(os.PathSeparator)) {
 			return fmt.Errorf("tar archive entry %q is outside of destination directory", header.Name)
 		}
 

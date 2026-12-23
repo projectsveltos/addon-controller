@@ -168,8 +168,8 @@ func deployDriftDetectionManagerGroupDeployment(ctx context.Context, restConfig 
 		clusterNamespace, mode)
 	driftDetectionManagerYAML = strings.ReplaceAll(driftDetectionManagerYAML, "$NAME", groupName)
 
-	return deployDriftDetectionManagerResources(ctx, restConfig, clusterNamespace, groupName, "", "",
-		driftDetectionManagerYAML, lbls, patches, logger)
+	return deployDriftDetectionManagerResources(ctx, restConfig, clusterNamespace, groupName,
+		"", true, "", "", driftDetectionManagerYAML, lbls, patches, logger)
 }
 
 // prepareDriftDetectionManagerGroupYAML sets the arguments of the drift-detection-manager serving

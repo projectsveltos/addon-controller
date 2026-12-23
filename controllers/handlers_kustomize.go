@@ -1434,7 +1434,10 @@ func extractTarGz(src, dest string) error {
 		}
 
 		target := filepath.Join(dest, filepath.Clean(header.Name))
-		if !strings.HasPrefix(target, dest) {
+		// The separator matters: without it a sibling directory sharing dest as a name prefix
+		// (e.g. /tmp/abcd for dest /tmp/abc) would be accepted.
+		cleanDest := filepath.Clean(dest)
+		if target != cleanDest && !strings.HasPrefix(target, cleanDest+string(os.PathSeparator)) {
 			return fmt.Errorf("tar archive entry %q is outside of destination directory", header.Name)
 		}
 

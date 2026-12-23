@@ -303,6 +303,56 @@ var _ = Describe("KustomizeRefs", func() {
 		_, err = os.Stat(filepath.Join(dest, "PaxHeader", "deploy.yaml"))
 		Expect(os.IsNotExist(err)).To(BeTrue())
 	})
+
+	It("extractTarGz rejects an entry resolving to a sibling directory sharing the destination name prefix", func() {
+		srcDir, err := os.MkdirTemp("", "test")
+		Expect(err).To(BeNil())
+		defer os.RemoveAll(srcDir)
+
+		dest, err := os.MkdirTemp("", "extract")
+		Expect(err).To(BeNil())
+		defer os.RemoveAll(dest)
+
+		// A directory next to dest whose name starts with dest's name: a plain prefix check
+		// would consider anything inside it to be inside dest
+		sibling := dest + "-sibling"
+		Expect(os.Mkdir(sibling, 0755)).To(Succeed())
+		defer os.RemoveAll(sibling)
+
+		src := filepath.Join(srcDir, "escape.tar")
+		writeTarArchive(src, false, map[string]string{
+			"../" + filepath.Base(sibling) + "/evil.yaml": "sibling\n",
+		})
+
+		err = controllers.ExtractTarGz(src, dest)
+		Expect(err).ToNot(BeNil())
+		Expect(err.Error()).To(ContainSubstring("outside of destination directory"))
+
+		_, err = os.Stat(filepath.Join(sibling, "evil.yaml"))
+		Expect(os.IsNotExist(err)).To(BeTrue())
+	})
+
+	It("extractTarGz rejects an entry escaping the destination directory", func() {
+		srcDir, err := os.MkdirTemp("", "test")
+		Expect(err).To(BeNil())
+		defer os.RemoveAll(srcDir)
+
+		dest, err := os.MkdirTemp("", "extract")
+		Expect(err).To(BeNil())
+		defer os.RemoveAll(dest)
+
+		src := filepath.Join(srcDir, "escape.tar")
+		writeTarArchive(src, false, map[string]string{
+			"../escape.yaml": "parent\n",
+		})
+
+		err = controllers.ExtractTarGz(src, dest)
+		Expect(err).ToNot(BeNil())
+		Expect(err.Error()).To(ContainSubstring("outside of destination directory"))
+
+		_, err = os.Stat(filepath.Join(filepath.Dir(dest), "escape.yaml"))
+		Expect(os.IsNotExist(err)).To(BeTrue())
+	})
 })
 
 var _ = Describe("Hash methods", func() {

@@ -20,18 +20,13 @@ import (
 	"context"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/discovery"
 	memory "k8s.io/client-go/discovery/cached"
-	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/restmapper"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-
-	"github.com/projectsveltos/libsveltos/lib/k8s_utils"
 )
 
 var (
@@ -40,8 +35,6 @@ var (
 	managementClusterAPIReader client.Reader
 
 	managementClusterConfig          *rest.Config
-	managementClusterDynamicConfig   *rest.Config
-	managementClusterDynamicClient   dynamic.Interface
 	managementClusterMapper          *restmapper.DeferredDiscoveryRESTMapper
 	managementClusterCachedDiscovery discovery.CachedDiscoveryInterface
 
@@ -63,15 +56,6 @@ func SetManagementClusterAccess(c client.Client, config *rest.Config, dc *discov
 
 	managementClusterCachedDiscovery = memory.NewMemCacheClient(dc)
 	managementClusterMapper = restmapper.NewDeferredDiscoveryRESTMapper(managementClusterCachedDiscovery)
-
-	managementClusterDynamicConfig = nil
-	managementClusterDynamicClient = nil
-	if config != nil {
-		if dynClient, err := dynamic.NewForConfig(config); err == nil {
-			managementClusterDynamicConfig = config
-			managementClusterDynamicClient = dynClient
-		}
-	}
 }
 
 // SetManagementClusterAPIReader sets the reader, not served from a cache, used to decide in which
@@ -136,56 +120,6 @@ func getManagementClusterClient() client.Client {
 
 func getManagementClusterMapper() *restmapper.DeferredDiscoveryRESTMapper {
 	return managementClusterMapper
-}
-
-func matchesManagementClusterConfig(cfg *rest.Config) bool {
-	if cfg == nil || managementClusterDynamicConfig == nil {
-		return false
-	}
-	if cfg == managementClusterDynamicConfig {
-		return true
-	}
-	if cfg.Impersonate.UserName != "" || cfg.Impersonate.UID != "" ||
-		len(cfg.Impersonate.Groups) > 0 || len(cfg.Impersonate.Extra) > 0 {
-
-		return false
-	}
-	return cfg.Host == managementClusterDynamicConfig.Host &&
-		cfg.BearerToken == managementClusterDynamicConfig.BearerToken &&
-		cfg.Username == managementClusterDynamicConfig.Username &&
-		cfg.WrapTransport == nil
-}
-
-func getManagementClusterDynamicClient(cfg *rest.Config) dynamic.Interface {
-	if matchesManagementClusterConfig(cfg) {
-		return managementClusterDynamicClient
-	}
-	return nil
-}
-
-func getManagementClusterDynamicResourceInterface(cfg *rest.Config,
-	gvk schema.GroupVersionKind, namespace string) (dynamic.ResourceInterface, error) {
-
-	dynClient := getManagementClusterDynamicClient(cfg)
-	mapper := getManagementClusterMapper()
-	if dynClient == nil || mapper == nil {
-		return k8s_utils.GetDynamicResourceInterface(cfg, gvk, namespace)
-	}
-
-	mapping, err := mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
-	if err != nil && meta.IsNoMatchError(err) {
-		invalidateManagementClusterCachedDiscover()
-		resetManagementClusterMapper()
-		mapping, err = mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
-	}
-	if err != nil {
-		return nil, err
-	}
-
-	if mapping.Scope.Name() == meta.RESTScopeNameNamespace {
-		return dynClient.Resource(mapping.Resource).Namespace(namespace), nil
-	}
-	return dynClient.Resource(mapping.Resource), nil
 }
 
 func getDriftDetectionConfigMap() string {

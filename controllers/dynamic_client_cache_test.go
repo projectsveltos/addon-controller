@@ -27,7 +27,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2/textlogger"
 
@@ -55,56 +54,6 @@ func (c *discoveryCountingRT) RoundTrip(req *http.Request) (*http.Response, erro
 }
 
 var _ = Describe("Cached dynamic resource interface", func() {
-	It("reuses cached management-cluster discovery and bypasses cache for impersonated or overridden configs", func() {
-		counting := &discoveryCountingRT{}
-		wrappedCfg := rest.CopyConfig(testEnv.Config)
-		wrappedCfg.WrapTransport = func(rt http.RoundTripper) http.RoundTripper {
-			counting.base = rt
-			return counting
-		}
-
-		dc, err := discovery.NewDiscoveryClientForConfig(wrappedCfg)
-		Expect(err).To(BeNil())
-
-		origDC, err := discovery.NewDiscoveryClientForConfig(testEnv.Config)
-		Expect(err).To(BeNil())
-
-		controllers.SetManagementClusterAccess(testEnv.Client, wrappedCfg, dc)
-		defer controllers.SetManagementClusterAccess(testEnv.Client, testEnv.Config, origDC)
-
-		cmGVK := schema.GroupVersionKind{Version: testV1APIVersion, Kind: testKindConfigMap}
-
-		// First lookup populates the cached RESTMapper.
-		dr, err := controllers.GetManagementClusterDynamicResourceInterface(wrappedCfg, cmGVK, "default")
-		Expect(err).To(BeNil())
-		Expect(dr).NotTo(BeNil())
-		afterFirst := counting.discoveryCalls.Load()
-		Expect(afterFirst).To(BeNumerically(">", 0))
-
-		// Subsequent lookups with the same config reuse cached discovery (0 extra discovery calls).
-		for range 5 {
-			dr, err = controllers.GetManagementClusterDynamicResourceInterface(wrappedCfg, cmGVK, "default")
-			Expect(err).To(BeNil())
-			Expect(dr).NotTo(BeNil())
-		}
-		Expect(counting.discoveryCalls.Load()).To(Equal(afterFirst))
-
-		// A config with Impersonate set must bypass the platform-admin cache.
-		impersonatedCfg := rest.CopyConfig(wrappedCfg)
-		impersonatedCfg.Impersonate = rest.ImpersonationConfig{
-			UserName: "system:serviceaccount:default:tenant-a",
-		}
-		_, err = controllers.GetManagementClusterDynamicResourceInterface(impersonatedCfg, cmGVK, "default")
-		Expect(err).To(BeNil())
-		Expect(counting.discoveryCalls.Load()).To(BeNumerically(">", afterFirst))
-
-		// A test-overridden broken config must bypass the cache and fail.
-		brokenCfg := rest.CopyConfig(wrappedCfg)
-		brokenCfg.Host = unreachableHost
-		_, err = controllers.GetManagementClusterDynamicResourceInterface(brokenCfg, cmGVK, "default")
-		Expect(err).NotTo(BeNil())
-	})
-
 	It("uses clustercache.GetDynamicResourceInterface for managed clusters without re-running discovery", func() {
 		counting := &discoveryCountingRT{}
 		wrappedCfg := rest.CopyConfig(testEnv.Config)
@@ -150,5 +99,21 @@ var _ = Describe("Cached dynamic resource interface", func() {
 			Expect(dr).NotTo(BeNil())
 		}
 		Expect(counting.discoveryCalls.Load()).To(Equal(afterFirst))
+	})
+
+	It("calls k8s_utils directly when targeting the management cluster", func() {
+		cmGVK := schema.GroupVersionKind{Version: testV1APIVersion, Kind: testKindConfigMap}
+		logger := textlogger.NewLogger(textlogger.NewConfig())
+
+		dr, err := controllers.GetDynamicResourceInterface(context.TODO(), true, testEnv.Config, nil,
+			cmGVK, corev1.NamespaceDefault, logger)
+		Expect(err).To(BeNil())
+		Expect(dr).NotTo(BeNil())
+
+		brokenCfg := rest.CopyConfig(testEnv.Config)
+		brokenCfg.Host = unreachableHost
+		_, err = controllers.GetDynamicResourceInterface(context.TODO(), true, brokenCfg, nil,
+			cmGVK, corev1.NamespaceDefault, logger)
+		Expect(err).NotTo(BeNil())
 	})
 })

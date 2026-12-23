@@ -59,6 +59,7 @@ import (
 	"github.com/projectsveltos/libsveltos/lib/clustercache"
 	"github.com/projectsveltos/libsveltos/lib/clusterproxy"
 	"github.com/projectsveltos/libsveltos/lib/deployer"
+	"github.com/projectsveltos/libsveltos/lib/k8s_utils"
 	logs "github.com/projectsveltos/libsveltos/lib/logsettings"
 	"github.com/projectsveltos/libsveltos/lib/mgmtagent"
 	"github.com/projectsveltos/libsveltos/lib/patcher"
@@ -1404,7 +1405,7 @@ func getDynamicResourceInterface(ctx context.Context, deployingToMgmtCluster boo
 	logger logr.Logger) (dynamic.ResourceInterface, error) {
 
 	if deployingToMgmtCluster || clusterSummary == nil {
-		return getManagementClusterDynamicResourceInterface(destConfig, gvk, namespace)
+		return k8s_utils.GetDynamicResourceInterface(destConfig, gvk, namespace)
 	}
 
 	adminNamespace, adminName := getClusterSummaryAdmin(clusterSummary)
@@ -1435,14 +1436,6 @@ func getMapperAndDynamicClient(ctx context.Context, isMgmtCluster bool, localCon
 		return mapper, dynClient, true, nil
 	}
 
-	if isMgmtCluster && adminName == "" {
-		if dynClient := getManagementClusterDynamicClient(getManagementClusterConfig()); dynClient != nil {
-			if mapper := getManagementClusterMapper(); mapper != nil {
-				return mapper, dynClient, true, nil
-			}
-		}
-	}
-
 	dc, err := discovery.NewDiscoveryClientForConfig(localConfig)
 	if err != nil {
 		return nil, nil, false, err
@@ -1463,12 +1456,7 @@ func getMapperAndDynamicClient(ctx context.Context, isMgmtCluster bool, localCon
 	return mapper, d, false, nil
 }
 
-func resetDiscoveryMapper(isMgmtCluster bool, clusterSummary *configv1beta1.ClusterSummary) {
-	if isMgmtCluster {
-		invalidateManagementClusterCachedDiscover()
-		resetManagementClusterMapper()
-		return
-	}
+func resetManagedDiscoveryMapper(clusterSummary *configv1beta1.ClusterSummary) {
 	cacheMgr := clustercache.GetManager()
 	cacheMgr.InvalidateDiscoveryClient(clusterSummary.Spec.ClusterNamespace,
 		clusterSummary.Spec.ClusterName, clusterSummary.Spec.ClusterType)
@@ -1543,7 +1531,7 @@ func processDeployedGVKs(ctx context.Context, isMgmtCluster bool, remoteConfig *
 		logger.V(logs.LogDebug).Info(fmt.Sprintf("removing stale resources for GVK %s", deployedGVKs[i].String()))
 		mapping, err := mapper.RESTMapping(deployedGVKs[i].GroupKind(), deployedGVKs[i].Version)
 		if err != nil && isCachedMapper && meta.IsNoMatchError(err) {
-			resetDiscoveryMapper(isMgmtCluster, clusterSummary)
+			resetManagedDiscoveryMapper(clusterSummary)
 			mapping, err = mapper.RESTMapping(deployedGVKs[i].GroupKind(), deployedGVKs[i].Version)
 		}
 		if err != nil {

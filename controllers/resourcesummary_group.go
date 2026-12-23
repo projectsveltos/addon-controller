@@ -254,6 +254,8 @@ func removeDriftDetectionManagerDeploymentOfCluster(ctx context.Context, restCon
 func removeClusterFromDriftDetectionManagerGroups(ctx context.Context, c client.Client, restConfig *rest.Config,
 	clusterNamespace, clusterName string, clusterType libsveltosv1beta1.ClusterType, logger logr.Logger) error {
 
+	forgetDriftManagerFingerprint(clusterNamespace, clusterName, clusterType)
+
 	emptied, err := getDriftDetectionAssigner(c).RemoveCluster(ctx, driftDetectionComponent,
 		clusterNamespace, clusterName, clusterType)
 	if err != nil {

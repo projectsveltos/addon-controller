@@ -10,13 +10,15 @@ To contribute to Projectsveltos, please follow these steps:
 2. Create a new branch for your changes.
 3. Make your changes and commit them with a clear commit message.
 4. Push your changes to your forked repository.
-5. Create a pull request to the dev repository.
+5. Open a pull request against the `main` branch of `projectsveltos/addon-controller` for normal development. See below for release fixes.
 
 Always verify your changes locally before pushing a PR:
 
-1. make lint
-2. make test
-3. make kind-test
+1. `make lint` runs the linter after generation.
+2. `make test` checks manifests, generates code, runs formatting and vet, then runs the unit tests with envtest.
+3. `make kind-test` runs the unit tests, sets up a local Kind environment and runs functional verification. Make sure Docker is available and check the cluster names in the [Makefile](Makefile) before starting.
+
+The default management and workload names are `sveltos-management` and `clusterapi-workload`. The `delete-cluster` target removes both of those clusters and the second workload cluster (`clusterapi-workload-2` by default). Check that they belong to your test run before using that target.
 
 ## Branches
 

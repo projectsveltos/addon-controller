@@ -194,7 +194,9 @@ func (r *SetReconciler) WatchForCAPI(mgr ctrl.Manager, c controller.Controller) 
 		mgr.GetCache(),
 		&clusterv1.Cluster{},
 		handler.TypedEnqueueRequestsFromMapFunc(r.requeueSetForCluster),
-		predicates.ClusterPredicate{Logger: mgr.GetLogger().WithValues("predicate", "clusterpredicate")},
+		predicates.ClusterSetPredicate{
+			ClusterPredicate: predicates.ClusterPredicate{Logger: mgr.GetLogger().WithValues("predicate", "clustersetpredicate")},
+		},
 	)
 
 	// When cluster-api cluster changes, according to ClusterPredicates,

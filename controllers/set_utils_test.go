@@ -35,6 +35,21 @@ import (
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 )
 
+// initializedCAPIClusters returns, for each reference, an initialized CAPI Cluster
+func initializedCAPIClusters(refs []corev1.ObjectReference) []client.Object {
+	initialized := true
+	objects := make([]client.Object, len(refs))
+	for i := range refs {
+		objects[i] = &clusterv1.Cluster{
+			ObjectMeta: metav1.ObjectMeta{Namespace: refs[i].Namespace, Name: refs[i].Name},
+			Status: clusterv1.ClusterStatus{
+				Initialization: clusterv1.ClusterInitializationStatus{ControlPlaneInitialized: &initialized},
+			},
+		}
+	}
+	return objects
+}
+
 var _ = Describe("Set utils", func() {
 	var logger logr.Logger
 
@@ -233,7 +248,10 @@ var _ = Describe("Set utils", func() {
 			Set: &clusterSet,
 		}
 
-		Expect(controllers.SelectClusters(context.TODO(), nil, setScope, logger)).To(Succeed())
+		c := fake.NewClientBuilder().WithScheme(scheme).
+			WithObjects(initializedCAPIClusters(clusterSet.Status.MatchingClusterRefs)...).Build()
+
+		Expect(controllers.SelectClusters(context.TODO(), c, setScope, logger)).To(Succeed())
 		Expect(len(clusterSet.Status.SelectedClusterRefs)).To(Equal(clusterSet.Spec.MaxReplicas))
 	})
 
@@ -278,8 +296,10 @@ var _ = Describe("Set utils", func() {
 			Set: &clusterSet,
 		}
 
-		// Only ClusterAPI clusters are used, so a nil client is fine
-		Expect(controllers.SelectClusters(context.TODO(), nil, setScope, logger)).To(Succeed())
+		c := fake.NewClientBuilder().WithScheme(scheme).
+			WithObjects(initializedCAPIClusters(clusterSet.Status.MatchingClusterRefs)...).Build()
+
+		Expect(controllers.SelectClusters(context.TODO(), c, setScope, logger)).To(Succeed())
 		Expect(len(clusterSet.Status.SelectedClusterRefs)).To(Equal(clusterSet.Spec.MaxReplicas))
 		// Every remaining selected cluster must still be one of the matching clusters
 		for i := range clusterSet.Status.SelectedClusterRefs {
@@ -326,7 +346,7 @@ var _ = Describe("Set utils", func() {
 
 			clusterSet.Status.MatchingClusterRefs = append(clusterSet.Status.MatchingClusterRefs,
 				corev1.ObjectReference{
-					Kind:       string(libsveltosv1beta1.ClusterTypeSveltos),
+					Kind:       libsveltosv1beta1.SveltosClusterKind,
 					APIVersion: libsveltosv1beta1.GroupVersion.String(),
 					Namespace:  sveltosCluster.Namespace,
 					Name:       sveltosCluster.Name,
@@ -350,7 +370,7 @@ var _ = Describe("Set utils", func() {
 			initObjects = append(initObjects, &sveltosCluster)
 
 			objectRef := &corev1.ObjectReference{
-				Kind:       string(libsveltosv1beta1.ClusterTypeSveltos),
+				Kind:       libsveltosv1beta1.SveltosClusterKind,
 				APIVersion: libsveltosv1beta1.GroupVersion.String(),
 				Namespace:  sveltosCluster.Namespace,
 				Name:       sveltosCluster.Name,
@@ -385,6 +405,59 @@ var _ = Describe("Set utils", func() {
 			clusterRef := clusterSet.Status.SelectedClusterRefs[i]
 			v := healthySveltosClusters[clusterRef]
 			Expect(v).To(BeTrue())
+		}
+	})
+	It("pruneConnectionDownClusters removes CAPI Cluster with RemoteConnectionProbe set to false and clusters not found", func() {
+		initialized := true
+		initObjects := []client.Object{}
+		matchingClusters := make([]corev1.ObjectReference, 0)
+		healthyClusters := make(map[corev1.ObjectReference]bool)
+
+		for _, probeStatus := range []metav1.ConditionStatus{
+			metav1.ConditionFalse, metav1.ConditionTrue, metav1.ConditionUnknown, "",
+		} {
+			capiCluster := &clusterv1.Cluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: randomString(),
+					Name:      randomString(),
+				},
+				Status: clusterv1.ClusterStatus{
+					Initialization: clusterv1.ClusterInitializationStatus{ControlPlaneInitialized: &initialized},
+				},
+			}
+			if probeStatus != "" {
+				capiCluster.Status.Conditions = []metav1.Condition{
+					{Type: clusterv1.ClusterRemoteConnectionProbeCondition, Status: probeStatus, Reason: "reason"},
+				}
+			}
+			initObjects = append(initObjects, capiCluster)
+
+			clusterRef := corev1.ObjectReference{
+				Kind:       clusterKind,
+				APIVersion: clusterv1.GroupVersion.String(),
+				Namespace:  capiCluster.Namespace,
+				Name:       capiCluster.Name,
+			}
+			matchingClusters = append(matchingClusters, clusterRef)
+			// Only connection probe false is pruned. Unknown and missing condition are not considered down
+			healthyClusters[clusterRef] = probeStatus != metav1.ConditionFalse
+		}
+
+		// A cluster which does not exist anymore is not selectable
+		matchingClusters = append(matchingClusters, corev1.ObjectReference{
+			Kind:       clusterKind,
+			APIVersion: clusterv1.GroupVersion.String(),
+			Namespace:  randomString(),
+			Name:       randomString(),
+		})
+
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(initObjects...).Build()
+
+		result, err := controllers.PruneConnectionDownClusters(context.TODO(), c, matchingClusters, logger)
+		Expect(err).To(BeNil())
+		Expect(len(result)).To(Equal(3))
+		for i := range result {
+			Expect(healthyClusters[result[i]]).To(BeTrue())
 		}
 	})
 })

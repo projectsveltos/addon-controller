@@ -21,7 +21,7 @@ import (
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/types"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -29,7 +29,6 @@ import (
 	"github.com/go-logr/logr"
 
 	"github.com/projectsveltos/addon-controller/pkg/scope"
-	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	"github.com/projectsveltos/libsveltos/lib/clusterproxy"
 	logs "github.com/projectsveltos/libsveltos/lib/logsettings"
 	libsveltosset "github.com/projectsveltos/libsveltos/lib/set"
@@ -142,43 +141,31 @@ func requeueForSet(set client.Object,
 	return requests
 }
 
+// pruneConnectionDownClusters removes from matchingClusters the clusters that cannot be configured:
+// SveltosClusters whose connection is down and CAPI Clusters whose remote connection probe is failing.
+// A cluster that no longer exists is removed as well.
 func pruneConnectionDownClusters(ctx context.Context, c client.Client, matchingClusters []corev1.ObjectReference,
 	logger logr.Logger) ([]corev1.ObjectReference, error) {
 
 	result := make([]corev1.ObjectReference, 0)
 	for i := range matchingClusters {
 		cluster := &matchingClusters[i]
-		clusterType := clusterproxy.GetClusterType(cluster)
 
-		if clusterType == libsveltosv1beta1.ClusterTypeSveltos {
-			sveltosCluster, err := getSveltosCluster(ctx, c, cluster.Namespace, cluster.Name)
-			if err != nil {
-				return nil, err
-			}
-			if sveltosCluster.Status.ConnectionStatus == libsveltosv1beta1.ConnectionDown {
-				logger.V(logs.LogDebug).Info(fmt.Sprintf("connection to sveltosCluster %s/%s is down. Ignore cluster",
-					cluster.Namespace, cluster.Name))
+		ready, err := clusterproxy.IsClusterReadyToBeConfigured(ctx, c, cluster, logger)
+		if err != nil {
+			if apierrors.IsNotFound(err) {
 				continue
 			}
+			return nil, err
+		}
+		if !ready {
+			logger.V(logs.LogDebug).Info(fmt.Sprintf("cluster %s %s/%s cannot be configured (connection down). Ignore cluster",
+				cluster.Kind, cluster.Namespace, cluster.Name))
+			continue
 		}
 
 		result = append(result, *cluster)
 	}
 
 	return result, nil
-}
-
-func getSveltosCluster(ctx context.Context, c client.Client,
-	clusterNamespace, clusterName string) (*libsveltosv1beta1.SveltosCluster, error) {
-
-	clusterNamespacedName := types.NamespacedName{
-		Namespace: clusterNamespace,
-		Name:      clusterName,
-	}
-
-	cluster := &libsveltosv1beta1.SveltosCluster{}
-	if err := c.Get(ctx, clusterNamespacedName, cluster); err != nil {
-		return nil, err
-	}
-	return cluster, nil
 }

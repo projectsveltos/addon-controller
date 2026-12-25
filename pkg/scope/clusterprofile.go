@@ -19,6 +19,7 @@ package scope
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	"github.com/go-logr/logr"
 	"github.com/pkg/errors"
@@ -76,6 +77,7 @@ type ProfileScope struct {
 	patchHelper    *patch.Helper
 	Profile        client.Object
 	controllerName string
+	failedMu       sync.Mutex
 }
 
 // PatchObject persists the feature configuration and status.
@@ -114,6 +116,9 @@ func (s *ProfileScope) GetSelector() *metav1.LabelSelector {
 }
 
 func (s *ProfileScope) SetFailedClusters(cluster *corev1.ObjectReference, err error) {
+	s.failedMu.Lock()
+	defer s.failedMu.Unlock()
+
 	status := s.GetStatus()
 	now := metav1.Now()
 
@@ -140,6 +145,9 @@ func (s *ProfileScope) SetFailedClusters(cluster *corev1.ObjectReference, err er
 }
 
 func (s *ProfileScope) ClearFailedClusters(cluster *corev1.ObjectReference) {
+	s.failedMu.Lock()
+	defer s.failedMu.Unlock()
+
 	status := s.GetStatus()
 
 	for i := range status.FailedClusters {

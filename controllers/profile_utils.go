@@ -21,14 +21,17 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/dariubs/percent"
 	"github.com/go-logr/logr"
 	"github.com/pkg/errors"
+	"golang.org/x/sync/errgroup"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -339,31 +342,55 @@ func createClusterConfiguration(ctx context.Context, c client.Client,
 	return nil, err
 }
 
+const (
+	maxParallelProfileOps = 16
+)
+
 // updateClusterConfigurations for each Sveltos/Cluster currently matching ClusterProfile/Profile:
 // - creates corresponding ClusterConfiguration if one does not exist already
 // - updates (eventually) corresponding ClusterConfiguration if one already exists
 // Both create and update only add ClusterProfile/Profile as OwnerReference for ClusterConfiguration
 func updateClusterConfigurations(ctx context.Context, c client.Client, profileScope *scope.ProfileScope) error {
-	for i := range profileScope.GetStatus().MatchingClusterRefs {
-		cluster := profileScope.GetStatus().MatchingClusterRefs[i]
+	refs := profileScope.GetStatus().MatchingClusterRefs
+	if len(refs) <= 1 {
+		for i := range refs {
+			cluster := refs[i]
 
-		// Create ClusterConfiguration if not already existing.
-		clusterConfiguration, err := createClusterConfiguration(ctx, c, &cluster)
-		if err != nil {
-			profileScope.Error(err, fmt.Sprintf("failed to create ClusterConfiguration for cluster %s/%s",
-				cluster.Namespace, cluster.Name))
-			return err
+			clusterConfiguration, err := createClusterConfiguration(ctx, c, &cluster)
+			if err != nil {
+				profileScope.Error(err, fmt.Sprintf("failed to create ClusterConfiguration for cluster %s/%s",
+					cluster.Namespace, cluster.Name))
+				return err
+			}
+			if err := updateClusterConfigurationWithProfile(ctx, c, profileScope.Profile, clusterConfiguration); err != nil {
+				profileScope.Error(err, fmt.Sprintf("failed to update ClusterConfiguration for cluster %s/%s",
+					cluster.Namespace, cluster.Name))
+				return err
+			}
 		}
-		// Update ClusterConfiguration
-		err = updateClusterConfigurationWithProfile(ctx, c, profileScope.Profile, clusterConfiguration)
-		if err != nil {
-			profileScope.Error(err, fmt.Sprintf("failed to update ClusterConfiguration for cluster %s/%s",
-				cluster.Namespace, cluster.Name))
-			return err
-		}
+		return nil
 	}
 
-	return nil
+	var g errgroup.Group
+	g.SetLimit(maxParallelProfileOps)
+	for i := range refs {
+		cluster := refs[i]
+		g.Go(func() error {
+			clusterConfiguration, err := createClusterConfiguration(ctx, c, &cluster)
+			if err != nil {
+				profileScope.Error(err, fmt.Sprintf("failed to create ClusterConfiguration for cluster %s/%s",
+					cluster.Namespace, cluster.Name))
+				return err
+			}
+			if err := updateClusterConfigurationWithProfile(ctx, c, profileScope.Profile, clusterConfiguration); err != nil {
+				profileScope.Error(err, fmt.Sprintf("failed to update ClusterConfiguration for cluster %s/%s",
+					cluster.Namespace, cluster.Name))
+				return err
+			}
+			return nil
+		})
+	}
+	return g.Wait()
 }
 
 // cleanClusterConfigurations finds all ClusterConfigurations currently owned by ClusterProfile/Profile.
@@ -395,6 +422,14 @@ func cleanClusterConfigurations(ctx context.Context, c client.Client, profileSco
 		return err
 	}
 
+	targetGK := schema.GroupKind{
+		Group: configv1beta1.GroupVersion.Group,
+		Kind:  profileScope.Profile.GetObjectKind().GroupVersionKind().Kind,
+	}
+	profileName := profileScope.Profile.GetName()
+	isClusterProfile := targetGK.Kind == configv1beta1.ClusterProfileKind
+
+	toClean := make([]*configv1beta1.ClusterConfiguration, 0)
 	for i := range clusterConfigurationList.Items {
 		cc := &clusterConfigurationList.Items[i]
 
@@ -410,12 +445,57 @@ func cleanClusterConfigurations(ctx context.Context, c client.Client, profileSco
 			continue
 		}
 
-		err = cleanClusterConfiguration(ctx, c, profileScope.Profile, cc)
-		if err != nil && !apierrors.IsNotFound(err) {
-			return err
+		if !clusterConfigurationReferencesProfile(cc, profileScope.Profile, targetGK, profileName, isClusterProfile) {
+			continue
+		}
+
+		toClean = append(toClean, cc)
+	}
+
+	if len(toClean) <= 1 {
+		for _, cc := range toClean {
+			err = cleanClusterConfiguration(ctx, c, profileScope.Profile, cc)
+			if err != nil && !apierrors.IsNotFound(err) {
+				return err
+			}
+		}
+		return nil
+	}
+
+	var g errgroup.Group
+	g.SetLimit(maxParallelProfileOps)
+	for _, cc := range toClean {
+		target := cc
+		g.Go(func() error {
+			if cErr := cleanClusterConfiguration(ctx, c, profileScope.Profile, target); cErr != nil && !apierrors.IsNotFound(cErr) {
+				return cErr
+			}
+			return nil
+		})
+	}
+	return g.Wait()
+}
+
+func clusterConfigurationReferencesProfile(cc *configv1beta1.ClusterConfiguration,
+	profile client.Object, targetGK schema.GroupKind, profileName string, isClusterProfile bool) bool {
+
+	if util.IsOwnedByObject(cc, profile, targetGK) {
+		return true
+	}
+	if isClusterProfile {
+		for j := range cc.Status.ClusterProfileResources {
+			if cc.Status.ClusterProfileResources[j].ClusterProfileName == profileName {
+				return true
+			}
+		}
+	} else {
+		for j := range cc.Status.ProfileResources {
+			if cc.Status.ProfileResources[j].ProfileName == profileName {
+				return true
+			}
 		}
 	}
-	return nil
+	return false
 }
 
 func cleanClusterConfiguration(ctx context.Context, c client.Client, profile client.Object,
@@ -603,7 +683,7 @@ func isClusterSummaryUpToDate(profileScope *scope.ProfileScope, clusterSummary *
 	annotations := getClusterSummaryAnnotations(profileScope.Profile.GetAnnotations(), clusterSummary.Annotations)
 
 	return reflect.DeepEqual(*profileScope.GetSpec(), clusterSummary.Spec.ClusterProfileSpec) &&
-		reflect.DeepEqual(annotations, clusterSummary.Annotations)
+		stringMapsEqual(annotations, clusterSummary.Annotations)
 }
 
 // getClusterSummaryAnnotations returns the annotations a ClusterSummary must have given the annotations
@@ -634,6 +714,18 @@ func getClusterSummaryAnnotations(profileAnnotations, clusterSummaryAnnotations 
 	}
 
 	return annotations
+}
+
+func stringMapsEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
 }
 
 func addClusterSummaryLabels(clusterSummary *configv1beta1.ClusterSummary, profileScope *scope.ProfileScope,
@@ -708,7 +800,6 @@ func createClusterSummary(ctx context.Context, c client.Client, profileScope *sc
 					UID:        profileScope.Profile.GetUID(),
 				},
 			},
-			Annotations: profileScope.Profile.GetAnnotations(),
 		},
 		Spec: configv1beta1.ClusterSummarySpec{
 			ClusterNamespace:   cluster.Namespace,
@@ -718,12 +809,92 @@ func createClusterSummary(ctx context.Context, c client.Client, profileScope *sc
 	}
 
 	clusterSummary.Spec.ClusterType = clusterproxy.GetClusterType(cluster)
-	clusterSummary.Labels = profileScope.Profile.GetLabels()
+	clusterSummary.Labels = maps.Clone(profileScope.Profile.GetLabels())
 	addClusterSummaryLabels(clusterSummary, profileScope, cluster)
 	// Copy annotation. Paused annotation might be set on ClusterProfile.
-	clusterSummary.Annotations = profileScope.Profile.GetAnnotations()
+	clusterSummary.Annotations = maps.Clone(profileScope.Profile.GetAnnotations())
+	// Only attach the finalizer atomically when tenant labels are valid; otherwise
+	// reconcileDelete's blockOnInvalidTenantIdentity would wedge deletion.
+	if validateClusterSummaryAdmin(clusterSummary) == nil {
+		clusterSummary.Finalizers = []string{configv1beta1.ClusterSummaryFinalizer}
+	}
 
 	return c.Create(ctx, clusterSummary)
+}
+
+func updateClusterSummariesUnbounded(ctx context.Context, c client.Client, profileScope *scope.ProfileScope) error {
+	refs := profileScope.GetStatus().MatchingClusterRefs
+	var (
+		mu                            sync.Mutex
+		firstErr                      error
+		matchingClusterSummaryDeleted bool
+		pausedClusters                []corev1.ObjectReference
+	)
+	emptyUpdating := &libsveltosset.Set{}
+	runOne := func(cluster *corev1.ObjectReference) {
+		logger := profileScope.WithValues("cluster",
+			fmt.Sprintf("%s:%s/%s", cluster.Kind, cluster.Namespace, cluster.Name))
+		outcome, err := updateClusterSummaryInstanceForCluster(ctx, c, cluster, profileScope,
+			emptyUpdating, logger)
+		if err != nil {
+			var deletedErr *ClusterSummaryDeletedError
+			if errors.As(err, &deletedErr) {
+				mu.Lock()
+				matchingClusterSummaryDeleted = true
+				mu.Unlock()
+				return
+			}
+			mu.Lock()
+			if firstErr == nil {
+				firstErr = err
+			}
+			mu.Unlock()
+			return
+		}
+		if outcome == updateDeferred {
+			mu.Lock()
+			pausedClusters = append(pausedClusters, *cluster)
+			mu.Unlock()
+		}
+	}
+
+	if len(refs) <= 1 {
+		for i := range refs {
+			runOne(&refs[i])
+		}
+	} else {
+		var g errgroup.Group
+		g.SetLimit(maxParallelProfileOps)
+		for i := range refs {
+			idx := i
+			g.Go(func() error {
+				runOne(&refs[idx])
+				return nil
+			})
+		}
+		_ = g.Wait()
+	}
+
+	if firstErr != nil {
+		return firstErr
+	}
+	if matchingClusterSummaryDeleted {
+		return fmt.Errorf("some clusterSummaries are being deleted. Must reconcile again")
+	}
+	if len(pausedClusters) > 0 {
+		if err := updateClusterSummariesOfPausedClusters(ctx, c, profileScope, pausedClusters, emptyUpdating); err != nil {
+			return err
+		}
+	}
+	if len(profileScope.GetStatus().UpdatedClusters.Clusters) > 0 ||
+		len(profileScope.GetStatus().UpdatingClusters.Clusters) > 0 ||
+		len(profileScope.GetStatus().UpdatedClusters.Hash) > 0 ||
+		len(profileScope.GetStatus().UpdatingClusters.Hash) > 0 {
+
+		profileScope.GetStatus().UpdatedClusters = configv1beta1.Clusters{}
+		profileScope.GetStatus().UpdatingClusters = configv1beta1.Clusters{}
+	}
+	return nil
 }
 
 // updateClusterSummaries for each Sveltos/Cluster currently matching ClusterProfile/Profile:
@@ -734,19 +905,26 @@ func createClusterSummary(ctx context.Context, c client.Client, profileScope *sc
 // so it does not take one of the MaxUpdate slots. Updating its ClusterSummary only makes the new configuration
 // visible (ClusterSummary.Status.PendingFeatures), it does not deploy anything.
 // Return an error if due to MaxUpdate not all ClusterSummaries are synced
-func updateClusterSummaries(ctx context.Context, c client.Client, profileScope *scope.ProfileScope) error {
-	currentHash := getProfileSpecHash(profileScope)
-
-	// Remove Status.UpdatedClusters if hash is different
+func prepareMaxUpdateClusterLists(profileScope *scope.ProfileScope, currentHash []byte) {
 	if !reflect.DeepEqual(profileScope.GetStatus().UpdatedClusters.Hash, currentHash) {
 		profileScope.GetStatus().UpdatedClusters = configv1beta1.Clusters{
 			Hash:     currentHash,
 			Clusters: []corev1.ObjectReference{},
 		}
 	}
-
-	// Remove clusters non matching anynmore from UpdatedClusters and UpdatingClusters
+	// Remove clusters non matching anymore from UpdatedClusters and UpdatingClusters
 	reviseUpdatedAndUpdatingClusters(profileScope)
+}
+
+func updateClusterSummaries(ctx context.Context, c client.Client, profileScope *scope.ProfileScope) error {
+	// Fast path when MaxUpdate is unset: skip rollout spec hashing & bookkeeping
+	// and fan out ClusterSummary create/update calls concurrently across matching clusters.
+	if profileScope.GetSpec().MaxUpdate == nil {
+		return updateClusterSummariesUnbounded(ctx, c, profileScope)
+	}
+	currentHash := getProfileSpecHash(profileScope)
+
+	prepareMaxUpdateClusterLists(profileScope, currentHash)
 
 	if err := reviseUpdatingClusterList(ctx, c, profileScope, currentHash); err != nil {
 		return err
@@ -1067,51 +1245,39 @@ func cleanClusterSummaries(ctx context.Context, c client.Client, profileScope *s
 		Kind:  profileScope.Profile.GetObjectKind().GroupVersionKind().Kind,
 	}
 
-	// Check if any ClusterSummary instance that needs to be removed is still present
-	foundClusterSummaries := false
-	for i := range clusterSummaryList.Items {
-		cs := &clusterSummaryList.Items[i]
+	// Check if any ClusterSummary instance that needs to be removed is still present.
+	// Fan out disjoint ClusterSummary deletes concurrently for fast fleet teardown.
+	var (
+		mu                    sync.Mutex
+		foundClusterSummaries bool
+	)
 
-		if util.IsOwnedByObject(cs, profileScope.Profile, targetGK) {
-			if _, ok := matching[getClusterInfo(cs.Spec.ClusterNamespace, cs.Spec.ClusterName, cs.Spec.ClusterType)]; !ok {
-				clusterRef := getClusterObjectReferenceFromClusterSummary(cs)
+	processItem := func(cs *configv1beta1.ClusterSummary) error {
+		found, err := cleanClusterSummaryItem(ctx, c, profileScope, cs, targetGK, matching, getClusterInfo)
+		if found {
+			mu.Lock()
+			foundClusterSummaries = true
+			mu.Unlock()
+		}
+		return err
+	}
 
-				if profileScope.IsDryRunSync() {
-					// In DryRun mode do not delete the ClusterSummary. Instead clear its
-					// helmCharts/policyRefs/kustomizationRefs and set syncMode to DryRun so
-					// that the next DryRun reconciliation shows all resources as being removed.
-					// The ClusterSummary stays alive so that if the user reverts the selector
-					// change there is no unnecessary undeploy+redeploy cycle.
-					if err := clearClusterSummaryRefs(ctx, c, cs, profileScope.GetSpec().SyncMode); err != nil {
-						profileScope.Error(err, fmt.Sprintf("failed to clear ClusterSummary refs for cluster %s/%s",
-							cs.Namespace, cs.Name))
-						return err
-					}
-					if err := createClusterReport(ctx, c, profileScope.Profile, clusterRef); err != nil {
-						profileScope.Error(err, fmt.Sprintf("failed to create ClusterReport for cluster %s/%s",
-							cs.Namespace, cs.Name))
-						return err
-					}
-					continue
-				}
-
-				currentClusterSummary, err := updateClusterSummary(ctx, c, profileScope, cs, clusterRef)
-				if err != nil {
-					profileScope.Error(err, fmt.Sprintf("failed to update ClusterSummary for cluster %s/%s",
-						cs.Namespace, cs.Name))
-					return err
-				}
-
-				foundClusterSummaries = true
-				err = c.Delete(ctx, currentClusterSummary)
-				if err != nil {
-					profileScope.Error(err, fmt.Sprintf("failed to delete ClusterSummary for cluster %s/%s",
-						cs.Namespace, cs.Name))
-					return err
-				}
+	if len(clusterSummaryList.Items) <= 1 {
+		for i := range clusterSummaryList.Items {
+			if err := processItem(&clusterSummaryList.Items[i]); err != nil {
+				return err
 			}
 		}
-		if err := updateClusterSummarySyncMode(ctx, c, cs, profileScope.GetSpec().SyncMode); err != nil {
+	} else {
+		var g errgroup.Group
+		g.SetLimit(maxParallelProfileOps)
+		for i := range clusterSummaryList.Items {
+			cs := &clusterSummaryList.Items[i]
+			g.Go(func() error {
+				return processItem(cs)
+			})
+		}
+		if err := g.Wait(); err != nil {
 			return err
 		}
 	}
@@ -1120,6 +1286,60 @@ func cleanClusterSummaries(ctx context.Context, c client.Client, profileScope *s
 		return errClusterSummariesStillPresent
 	}
 	return nil
+}
+
+func cleanClusterSummaryItem(ctx context.Context, c client.Client, profileScope *scope.ProfileScope,
+	cs *configv1beta1.ClusterSummary, targetGK schema.GroupKind, matching map[string]bool,
+	getClusterInfo func(string, string, libsveltosv1beta1.ClusterType) string,
+) (bool, error) {
+
+	found := false
+	if util.IsOwnedByObject(cs, profileScope.Profile, targetGK) {
+		if _, ok := matching[getClusterInfo(cs.Spec.ClusterNamespace, cs.Spec.ClusterName, cs.Spec.ClusterType)]; !ok {
+			clusterRef := getClusterObjectReferenceFromClusterSummary(cs)
+
+			if profileScope.IsDryRunSync() {
+				// In DryRun mode do not delete the ClusterSummary. Instead clear its
+				// helmCharts/policyRefs/kustomizationRefs and set syncMode to DryRun so
+				// that the next DryRun reconciliation shows all resources as being removed.
+				// The ClusterSummary stays alive so that if the user reverts the selector
+				// change there is no unnecessary undeploy+redeploy cycle.
+				if err := clearClusterSummaryRefs(ctx, c, cs, profileScope.GetSpec().SyncMode); err != nil {
+					profileScope.Error(err, fmt.Sprintf("failed to clear ClusterSummary refs for cluster %s/%s",
+						cs.Namespace, cs.Name))
+					return false, err
+				}
+				if err := createClusterReport(ctx, c, profileScope.Profile, clusterRef); err != nil {
+					profileScope.Error(err, fmt.Sprintf("failed to create ClusterReport for cluster %s/%s",
+						cs.Namespace, cs.Name))
+					return false, err
+				}
+				return false, nil
+			}
+
+			currentClusterSummary, err := updateClusterSummary(ctx, c, profileScope, cs, clusterRef)
+			if err != nil {
+				if apierrors.IsNotFound(err) {
+					return false, nil
+				}
+				profileScope.Error(err, fmt.Sprintf("failed to update ClusterSummary for cluster %s/%s",
+					cs.Namespace, cs.Name))
+				return false, err
+			}
+
+			found = true
+			// Skip redundant DELETE RPCs when the ClusterSummary is already terminating.
+			if currentClusterSummary.DeletionTimestamp.IsZero() {
+				err = c.Delete(ctx, currentClusterSummary)
+				if err != nil && !apierrors.IsNotFound(err) {
+					profileScope.Error(err, fmt.Sprintf("failed to delete ClusterSummary for cluster %s/%s",
+						cs.Namespace, cs.Name))
+					return true, err
+				}
+			}
+		}
+	}
+	return found, updateClusterSummarySyncMode(ctx, c, cs, profileScope.GetSpec().SyncMode)
 }
 
 // clearClusterSummaryRefs zeros out the deployable content of a ClusterSummary and sets its
@@ -1280,18 +1500,28 @@ func cleanClusterReports(ctx context.Context, c client.Client, profileScope *sco
 		return err
 	}
 
-	for i := range clusterReportList.Items {
-		cr := &clusterReportList.Items[i]
-
-		err = c.Delete(ctx, cr)
-		if err != nil {
-			if !apierrors.IsNotFound(err) {
+	if len(clusterReportList.Items) <= 1 {
+		for i := range clusterReportList.Items {
+			cr := &clusterReportList.Items[i]
+			if err = c.Delete(ctx, cr); err != nil && !apierrors.IsNotFound(err) {
 				return err
 			}
 		}
+		return nil
 	}
 
-	return nil
+	var g errgroup.Group
+	g.SetLimit(maxParallelProfileOps)
+	for i := range clusterReportList.Items {
+		cr := &clusterReportList.Items[i]
+		g.Go(func() error {
+			if dErr := c.Delete(ctx, cr); dErr != nil && !apierrors.IsNotFound(dErr) {
+				return dErr
+			}
+			return nil
+		})
+	}
+	return g.Wait()
 }
 
 // getProfileSpecHash returns hash of current clusterProfile/Profile Spec.
@@ -1507,6 +1737,8 @@ func reconcileDeleteCommon(ctx context.Context, c client.Client, profileScope *s
 			if waitErr := getWaitingForPausedClustersError(ctx, c, profileScope, logger); waitErr != nil {
 				return waitErr
 			}
+			logger.V(logs.LogDebug).Info("waiting for ClusterSummaries to finish terminating")
+			return err
 		}
 		logger.V(logs.LogInfo).Error(err, "failed to clean ClusterSummaries")
 		return err

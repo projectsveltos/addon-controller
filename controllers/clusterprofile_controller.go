@@ -59,6 +59,9 @@ type ClusterProfileReconciler struct {
 	// use a Mutex to update Map as MaxConcurrentReconciles is higher than one
 	Mux sync.Mutex
 
+	// consecutive times a consumer has been found waiting for a (Cluster)Set to assign clusters
+	assignmentWaits assignmentWaits
+
 	// key: ClusterSet: value ClusterProfiles currently referencing the ClusterSet
 	ClusterSetMap map[corev1.ObjectReference]*libsveltosset.Set
 
@@ -202,10 +205,15 @@ func (r *ClusterProfileReconciler) reconcileNormal(
 	}
 
 	// Get all clusters from referenced ClusterSets
-	clusterSetClusters, err := r.getClustersFromClusterSets(ctx, profileScope.GetSpec().SetRefs, logger)
+	clusterSetClusters, err := r.getClustersFromClusterSets(ctx, profileScope.Profile.GetName(),
+		profileScope.GetSpec().SetRefs, logger)
 	if err != nil {
+		if errors.Is(err, errAssignmentPending) {
+			return r.waitForAssignment(profileScope, err)
+		}
 		return reconcile.Result{RequeueAfter: normalRequeueAfter}
 	}
+	r.assignmentWaits.reset(configv1beta1.ClusterProfileKind, "", profileScope.Profile.GetName())
 	matchingCluster = append(matchingCluster, clusterSetClusters...)
 
 	profileRef := getKeyFromObject(r.Scheme, profileScope.Profile)
@@ -242,7 +250,7 @@ func (r *ClusterProfileReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			MaxConcurrentReconciles: r.ConcurrentReconciles,
 		}).
 		Watches(&libsveltosv1beta1.ClusterSet{},
-			handler.EnqueueRequestsFromMapFunc(r.requeueClusterProfileForClusterSet),
+			consumersSetEventHandler(r.requeueClusterProfileForClusterSet),
 			builder.WithPredicates(
 				SetPredicates(mgr.GetLogger().WithValues("predicate", "clustersetpredicate")),
 			),
@@ -364,8 +372,26 @@ func (r *ClusterProfileReconciler) GetController() controller.Controller {
 	return r.ctrl
 }
 
-func (r *ClusterProfileReconciler) getClustersFromClusterSets(ctx context.Context, clusterSetRefs []string,
-	logger logr.Logger) ([]corev1.ObjectReference, error) {
+// waitForAssignment is invoked when a referenced ClusterSet has not assigned clusters to this
+// ClusterProfile yet. Nothing is changed in the clusters: the ClusterProfile is registered as
+// consumer, so the ClusterSet status change reconciles it, and requeued shortly as a safety net.
+func (r *ClusterProfileReconciler) waitForAssignment(profileScope *scope.ProfileScope,
+	err error) reconcile.Result {
+
+	name := profileScope.Profile.GetName()
+	waits := r.assignmentWaits.recordWait(configv1beta1.ClusterProfileKind, "", name)
+	logAssignmentPending(waits, err, profileScope.Logger)
+
+	r.updateMaps(profileScope)
+
+	return reconcile.Result{RequeueAfter: assignmentPendingRequeueAfter}
+}
+
+// getClustersFromClusterSets returns the clusters selected by the referenced ClusterSets for the
+// ClusterProfile named clusterProfileName. It returns errAssignmentPending when a ClusterSet
+// with the Spread policy has not processed the ClusterProfile yet.
+func (r *ClusterProfileReconciler) getClustersFromClusterSets(ctx context.Context, clusterProfileName string,
+	clusterSetRefs []string, logger logr.Logger) ([]corev1.ObjectReference, error) {
 
 	clusters := make([]corev1.ObjectReference, 0)
 	for i := range clusterSetRefs {
@@ -380,9 +406,12 @@ func (r *ClusterProfileReconciler) getClustersFromClusterSets(ctx context.Contex
 			return nil, err
 		}
 
-		if clusterSet.Status.SelectedClusterRefs != nil {
-			clusters = append(clusters, clusterSet.Status.SelectedClusterRefs...)
+		assigned, err := getAssignedClusters(&clusterSet.Spec, &clusterSet.Status,
+			configv1beta1.ClusterProfileKind, "", clusterProfileName)
+		if err != nil {
+			return nil, fmt.Errorf("clusterSet %s: %w", clusterSetRefs[i], err)
 		}
+		clusters = append(clusters, assigned...)
 	}
 
 	return clusters, nil

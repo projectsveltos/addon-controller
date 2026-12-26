@@ -498,7 +498,7 @@ var _ = Describe("Profile Controller", func() {
 		}
 
 		clusters, err := controllers.GetClustersFromSets(reconciler, context.TODO(),
-			profile.Namespace, profile.Spec.SetRefs, logger)
+			profile.Namespace, profile.Name, profile.Spec.SetRefs, logger)
 		Expect(err).To(BeNil())
 		Expect(clusters).ToNot(BeNil())
 		for i := range set1.Status.SelectedClusterRefs {

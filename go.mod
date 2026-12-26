@@ -20,7 +20,7 @@ require (
 	github.com/onsi/gomega v1.47.0
 	github.com/opencontainers/image-spec v1.1.1
 	github.com/pkg/errors v0.9.1
-	github.com/projectsveltos/libsveltos v1.19.1-0.20261224162757-dc2069e1e315
+	github.com/projectsveltos/libsveltos v1.19.1-0.20261226092220-8da90be96a9c
 	github.com/prometheus/client_golang v1.25.0
 	github.com/sigstore/cosign/v3 v3.1.7
 	github.com/sigstore/sigstore v1.11.4

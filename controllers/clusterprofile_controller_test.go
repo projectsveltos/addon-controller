@@ -156,7 +156,7 @@ var _ = Describe("Profile: Reconciler", func() {
 		}
 
 		clusters, err := controllers.GetClustersFromClusterSets(reconciler, context.TODO(),
-			clusterProfile.Spec.SetRefs, logger)
+			clusterProfile.Name, clusterProfile.Spec.SetRefs, logger)
 		Expect(err).To(BeNil())
 		Expect(clusters).ToNot(BeNil())
 		for i := range clusterSet1.Status.SelectedClusterRefs {

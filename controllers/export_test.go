@@ -23,6 +23,7 @@ import (
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/rest"
@@ -337,6 +338,16 @@ var (
 	SelectClusters              = selectClusters
 	SelectMoreClusters          = selectMoreClusters
 	PruneConnectionDownClusters = pruneConnectionDownClusters
+
+	AssignClusters                 = assignClusters
+	ListSetConsumers               = listSetConsumers
+	GetAssignedClusters            = getAssignedClusters
+	SetsAffectedByConsumerUpdate   = setsAffectedByConsumerUpdate
+	ConsumerEventHandler           = consumerEventHandler
+	ConsumersSetEventHandler       = consumersSetEventHandler
+	ErrAssignmentPending           = errAssignmentPending
+	AssignmentPendingInfoThreshold = assignmentPendingInfoThreshold
+	AssignmentPendingRequeueAfter  = assignmentPendingRequeueAfter
 )
 
 var (
@@ -686,4 +697,12 @@ func (w *TestWatcherManager) WatcherState(gvk schema.GroupVersionKind) (watching
 	_, hasPolicy = w.m.requestorForMgmtResourcesPolicyRef[gvk]
 	_, hasKustomize = w.m.requestorForMgmtResourcesKustomizeRef[gvk]
 	return watching, hasPolicy, hasKustomize
+}
+
+// SetConsumer is a ClusterProfile or a Profile referencing a (Cluster)Set
+type SetConsumer = setConsumer
+
+// NewSetConsumer returns a SetConsumer for tests, which cannot set the unexported fields
+func NewSetConsumer(kind, namespace, name string, creationTimestamp metav1.Time) SetConsumer {
+	return setConsumer{kind: kind, namespace: namespace, name: name, creationTimestamp: creationTimestamp}
 }

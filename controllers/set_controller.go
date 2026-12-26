@@ -36,6 +36,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/pkg/errors"
 
+	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
 	"github.com/projectsveltos/addon-controller/pkg/scope"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	logs "github.com/projectsveltos/libsveltos/lib/logsettings"
@@ -176,6 +177,7 @@ func (r *SetReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				predicates.SveltosClusterSetPredicates(mgr.GetLogger().WithValues("predicate", "sveltosclustersetpredicate")),
 			),
 		).
+		Watches(&configv1beta1.Profile{}, consumerEventHandler(true)).
 		Build(r)
 	if err != nil {
 		return errors.Wrap(err, "error creating controller")

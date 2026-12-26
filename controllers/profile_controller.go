@@ -62,6 +62,9 @@ type ProfileReconciler struct {
 	// use a Mutex to update Map as MaxConcurrentReconciles is higher than one
 	Mux sync.Mutex
 
+	// consecutive times a consumer has been found waiting for a (Cluster)Set to assign clusters
+	assignmentWaits assignmentWaits
+
 	// key: Set; value: set of Profiles currently referencing the Set
 	SetMap map[corev1.ObjectReference]*libsveltosset.Set
 
@@ -236,10 +239,15 @@ func (r *ProfileReconciler) reconcileNormal(
 	}
 
 	// Get all clusters from referenced Sets
-	clusterSetClusters, err := r.getClustersFromSets(ctx, profileScope.Namespace(), profileScope.GetSpec().SetRefs, logger)
+	clusterSetClusters, err := r.getClustersFromSets(ctx, profileScope.Namespace(), profileScope.Profile.GetName(),
+		profileScope.GetSpec().SetRefs, logger)
 	if err != nil {
+		if errors.Is(err, errAssignmentPending) {
+			return r.waitForAssignment(profileScope, err)
+		}
 		return reconcile.Result{RequeueAfter: normalRequeueAfter}
 	}
+	r.assignmentWaits.reset(configv1beta1.ProfileKind, profileScope.Namespace(), profileScope.Profile.GetName())
 	matchingCluster = append(matchingCluster, clusterSetClusters...)
 
 	// Get all clusters where deployment is required based on dependent ClusterProfile instances
@@ -277,7 +285,7 @@ func (r *ProfileReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			MaxConcurrentReconciles: r.ConcurrentReconciles,
 		}).
 		Watches(&libsveltosv1beta1.Set{},
-			handler.EnqueueRequestsFromMapFunc(r.requeueProfileForSet),
+			consumersSetEventHandler(r.requeueProfileForSet),
 			builder.WithPredicates(
 				SetPredicates(mgr.GetLogger().WithValues("predicate", "setpredicate")),
 			),
@@ -532,8 +540,26 @@ func (r *ProfileReconciler) GetController() controller.Controller {
 	return r.ctrl
 }
 
-func (r *ProfileReconciler) getClustersFromSets(ctx context.Context, namespace string, setRefs []string,
-	logger logr.Logger) ([]corev1.ObjectReference, error) {
+// waitForAssignment is invoked when a referenced Set has not assigned clusters to this
+// Profile yet. Nothing is changed in the clusters: the Profile is registered as consumer, so the
+// Set status change reconciles it, and requeued shortly as a safety net.
+func (r *ProfileReconciler) waitForAssignment(profileScope *scope.ProfileScope,
+	err error) reconcile.Result {
+
+	waits := r.assignmentWaits.recordWait(configv1beta1.ProfileKind, profileScope.Namespace(),
+		profileScope.Profile.GetName())
+	logAssignmentPending(waits, err, profileScope.Logger)
+
+	r.updateMaps(profileScope)
+
+	return reconcile.Result{RequeueAfter: assignmentPendingRequeueAfter}
+}
+
+// getClustersFromSets returns the clusters selected by the referenced Sets for the Profile named
+// profileName. It returns errAssignmentPending when a Set with the Spread policy has not
+// processed the Profile yet.
+func (r *ProfileReconciler) getClustersFromSets(ctx context.Context, namespace, profileName string,
+	setRefs []string, logger logr.Logger) ([]corev1.ObjectReference, error) {
 
 	clusters := make([]corev1.ObjectReference, 0)
 	for i := range setRefs {
@@ -549,9 +575,12 @@ func (r *ProfileReconciler) getClustersFromSets(ctx context.Context, namespace s
 			return nil, err
 		}
 
-		if set.Status.SelectedClusterRefs != nil {
-			clusters = append(clusters, set.Status.SelectedClusterRefs...)
+		assigned, err := getAssignedClusters(&set.Spec, &set.Status,
+			configv1beta1.ProfileKind, namespace, profileName)
+		if err != nil {
+			return nil, fmt.Errorf("set %s/%s: %w", namespace, setRefs[i], err)
 		}
+		clusters = append(clusters, assigned...)
 	}
 
 	return clusters, nil

@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
+	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
 	"github.com/projectsveltos/addon-controller/pkg/scope"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	logs "github.com/projectsveltos/libsveltos/lib/logsettings"
@@ -167,6 +168,7 @@ func (r *ClusterSetReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				predicates.SveltosClusterSetPredicates(mgr.GetLogger().WithValues("predicate", "sveltosclustersetpredicate")),
 			),
 		).
+		Watches(&configv1beta1.ClusterProfile{}, consumerEventHandler(false)).
 		Build(r)
 	if err != nil {
 		return errors.Wrap(err, "error creating controller")

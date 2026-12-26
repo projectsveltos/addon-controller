@@ -29,6 +29,7 @@ import (
 	"github.com/go-logr/logr"
 
 	"github.com/projectsveltos/addon-controller/pkg/scope"
+	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 	"github.com/projectsveltos/libsveltos/lib/clusterproxy"
 	logs "github.com/projectsveltos/libsveltos/lib/logsettings"
 	libsveltosset "github.com/projectsveltos/libsveltos/lib/set"
@@ -45,6 +46,10 @@ func selectClusters(ctx context.Context, c client.Client, setScope *scope.SetSco
 	healthyMatchingClusters, err := pruneConnectionDownClusters(ctx, c, status.MatchingClusterRefs, logger)
 	if err != nil {
 		return err
+	}
+
+	if spec.SelectionPolicy == libsveltosv1beta1.SelectionPolicySpread {
+		return selectClustersSpread(ctx, c, setScope, healthyMatchingClusters)
 	}
 
 	currentMatchingHealthyCluster := make(map[corev1.ObjectReference]bool)

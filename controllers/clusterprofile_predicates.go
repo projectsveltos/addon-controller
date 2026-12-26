@@ -69,6 +69,13 @@ func SetPredicates(logger logr.Logger) predicate.Funcs {
 				return true
 			}
 
+			// if clusters assigned to the consumers have changed, reconcile
+			if !reflect.DeepEqual(oldStatus.ConsumerAssignments, newStatus.ConsumerAssignments) {
+				log.V(logs.LogVerbose).Info(
+					"(Cluster)Set consumer assignments has changed. Will attempt to reconcile associated ClusterProfiles/Profiles.")
+				return true
+			}
+
 			// otherwise, return false
 			log.V(logs.LogVerbose).Info(
 				"(Cluster)Set did not match expected conditions.  Will not attempt to reconcile associated ClusterProfiles/Profiles.")

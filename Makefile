@@ -379,7 +379,7 @@ create-cluster-agentless-grouping: $(KIND) $(KUBECTL) $(ENVSUBST) $(KUSTOMIZE) #
 
 .PHONY: fv-agentless-grouping
 fv-agentless-grouping: export KUBECONFIG := $(GROUPING_KUBECONFIG)
-fv-agentless-grouping: $(KUBECTL) $(GINKGO) ## Run the agentless grouping FV test. Run after create-cluster-agentless-grouping.
+fv-agentless-grouping: $(KUBECTL) $(GINKGO) ## Run the agentless grouping and Spread ClusterSet FV tests. Run after create-cluster-agentless-grouping.
 	@$(KUBECTL) config current-context | grep -q '^kind-' || (echo "current context is not a kind cluster"; exit 1)
 	cd test/fv; $(GINKGO) --label-filter='AGENTLESS-GROUPING' --v --trace
 

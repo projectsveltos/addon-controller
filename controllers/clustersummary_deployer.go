@@ -991,6 +991,10 @@ func (r *ClusterSummaryReconciler) updateFeatureStatus(clusterSummaryScope *scop
 			string(featureID), clusterSummary.Spec.ClusterType, r.getConsecutiveFailures(clusterSummaryScope, featureID),
 			profileKind, profileNamespace, profileName, logger)
 	}
+
+	// The hash stored above was computed by this version of the addon-controller. The init container
+	// uses it to know whether the hash can be left alone.
+	clusterSummaryScope.SetHashComputedBy(featureID, r.Version)
 }
 
 func (r *ClusterSummaryReconciler) convertResultStatus(result deployer.Result) *libsveltosv1beta1.FeatureStatus {

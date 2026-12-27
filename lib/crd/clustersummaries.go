@@ -2624,6 +2624,13 @@ spec:
                         time
                       format: byte
                       type: string
+                    hashComputedBy:
+                      description: |-
+                        HashComputedBy is the Sveltos version of the addon-controller that computed Hash. When the
+                        addon-controller restarts running the same version the way Hash is computed cannot have
+                        changed, so Hash is kept as is. A different or missing value means Hash might have been
+                        computed differently and it is refreshed at startup, without redeploying.
+                      type: string
                     lastAppliedTime:
                       description: LastAppliedTime is the time feature was last reconciled
                       format: date-time

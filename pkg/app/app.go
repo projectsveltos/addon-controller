@@ -933,7 +933,7 @@ func runInitContainerWork(ctx context.Context, config *rest.Config,
 	}
 
 	controllers.SetManagementClusterAccess(controllers.NewInitCachingClient(directClient), initConfig, dc)
-	controllers.Initialization(ctx, initConfig, scheme, shardKey,
+	controllers.Initialization(ctx, initConfig, scheme, shardKey, version,
 		ctrl.Log.WithName("initialization"))
 }
 

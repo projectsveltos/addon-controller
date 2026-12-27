@@ -86,6 +86,7 @@ spec:
       - args:
         - --report-mode=0
         - --shard-key={{.SHARD}}
+        - --version=main
         - --agent-in-mgmt-cluster=false
         env:
         - name: GOMEMLIMIT

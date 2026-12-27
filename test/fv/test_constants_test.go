@@ -251,6 +251,9 @@ const (
 	// ArgoCD chart
 	argocdName       = "argocd"
 	argocdServerName = "argocd-server"
+	argocdRepoURL    = "https://argoproj.github.io/argo-helm"
+	argocdRepoName   = "argo"
+	argocdChartName  = "argo/argo-cd"
 
 	// Wildfly chart
 	wildflyRepoURL   = "https://docs.wildfly.org/wildfly-charts/"

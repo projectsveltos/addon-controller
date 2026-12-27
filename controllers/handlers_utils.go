@@ -2070,7 +2070,11 @@ func getClusterProfileSpecHash(ctx context.Context, clusterSummary *configv1beta
 	}
 	config += string(mgmtResourceHash)
 
-	patchesHash, err := getPatchesHash(ctx, clusterSummary, logger)
+	mgmtResources, err := collectTemplateResourceRefs(ctx, clusterSummary)
+	if err != nil {
+		return "", err
+	}
+	patchesHash, err := getPatchesHash(ctx, clusterSummary, mgmtResources, logger)
 	if err != nil {
 		return "", err
 	}
@@ -2134,13 +2138,7 @@ func getTemplateResourceRefHash(ctx context.Context, clusterSummary *configv1bet
 }
 
 func getPatchesHash(ctx context.Context, clusterSummary *configv1beta1.ClusterSummary,
-	logger logr.Logger) (string, error) {
-
-	mgmtResources, err := collectTemplateResourceRefs(ctx, clusterSummary)
-	if err != nil {
-		logger.V(logs.LogInfo).Error(err, "failed to collect templateResourceRefs")
-		return "", err
-	}
+	mgmtResources map[string]*unstructured.Unstructured, logger logr.Logger) (string, error) {
 
 	patches, err := instantiatedPatches(ctx, clusterSummary, clusterSummary.Name, mgmtResources, logger)
 	if err != nil {

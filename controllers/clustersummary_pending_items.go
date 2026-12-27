@@ -271,7 +271,7 @@ func getHelmChartChanges(ctx context.Context, dCtx *deploymentContext, chart *co
 		changes = append(changes, "values changed")
 	}
 
-	patchesHash, err := getHelmChartPatchesHash(ctx, dCtx.clusterSummary, logger)
+	patchesHash, err := getHelmChartPatchesHash(ctx, dCtx.clusterSummary, dCtx.mgmtResources, logger)
 	if err != nil {
 		return nil, err
 	}

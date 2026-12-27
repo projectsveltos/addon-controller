@@ -1814,6 +1814,79 @@ var _ = Describe("HandlersHelm", func() {
 		Expect(instaniatedChart.ChartVersion).To(Equal(helmChart.ChartVersion))
 	})
 
+	Context("Flux source namespace after template instantiation", func() {
+		// instantiateChartWithRepositoryURL instantiates a chart with the given repositoryURL
+		// as part of a ClusterSummary owned by ownerKind (Profile or ClusterProfile)
+		instantiateChartWithRepositoryURL := func(ownerKind, repositoryURL string,
+		) (*configv1beta1.HelmChart, error) {
+
+			clusterSummary.Namespace = defaultNamespace
+			clusterSummary.Spec.ClusterNamespace = defaultNamespace
+			clusterSummary.OwnerReferences[0].Kind = ownerKind
+
+			cluster := &clusterv1.Cluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      clusterSummary.Spec.ClusterName,
+					Namespace: clusterSummary.Spec.ClusterNamespace,
+				},
+			}
+			Expect(testEnv.Create(context.TODO(), cluster)).To(Succeed())
+			Expect(waitForObject(context.TODO(), testEnv.Client, cluster)).To(Succeed())
+
+			clusterObjects, err := controllers.FetchClusterObjects(context.TODO(), testEnv.Config, testEnv.Client,
+				clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName, libsveltosv1beta1.ClusterTypeCapi,
+				textlogger.NewLogger(textlogger.NewConfig()))
+			Expect(err).To(BeNil())
+
+			helmChart := &configv1beta1.HelmChart{
+				ReleaseName: randomString(), ReleaseNamespace: randomString(),
+				RepositoryURL:   repositoryURL,
+				HelmChartAction: configv1beta1.HelmChartActionInstall,
+			}
+
+			return controllers.GetInstantiatedChartIdentity(context.TODO(),
+				controllers.NewDeploymentContext(clusterSummary, clusterObjects, nil), helmChart,
+				textlogger.NewLogger(textlogger.NewConfig()))
+		}
+
+		It("getInstantiatedChartIdentity rejects, for a Profile, a templated Flux source in another namespace", func() {
+			// The scheme comes from a template, so the namespace is not pinned when the Profile is reconciled
+			repositoryURL := `{{ "gitrepository" }}://` + randomString() + "/repo/chart"
+
+			_, err := instantiateChartWithRepositoryURL(configv1beta1.ProfileKind, repositoryURL)
+			Expect(err).ToNot(BeNil())
+			var templateErr *configv1beta1.TemplateInstantiationError
+			Expect(errors.As(err, &templateErr)).To(BeTrue())
+			Expect(err.Error()).To(ContainSubstring("can only reference a Flux source in its own namespace"))
+		})
+
+		It("getInstantiatedChartIdentity rejects, for a Profile, a Flux source namespace rendered by a template", func() {
+			// Instantiation produces a string that is itself a template: it is not the Profile namespace
+			repositoryURL := `gitrepository://{{ "{{ \"` + defaultNamespace + `\" }}" }}/repo/chart`
+
+			_, err := instantiateChartWithRepositoryURL(configv1beta1.ProfileKind, repositoryURL)
+			Expect(err).ToNot(BeNil())
+			Expect(err.Error()).To(ContainSubstring("can only reference a Flux source in its own namespace"))
+		})
+
+		It("getInstantiatedChartIdentity accepts, for a Profile, a templated Flux source in its own namespace", func() {
+			repositoryURL := `{{ "gitrepository" }}://` + defaultNamespace + "/repo/chart"
+
+			instantiatedChart, err := instantiateChartWithRepositoryURL(configv1beta1.ProfileKind, repositoryURL)
+			Expect(err).To(BeNil())
+			Expect(instantiatedChart.RepositoryURL).To(Equal("gitrepository://" + defaultNamespace + "/repo/chart"))
+		})
+
+		It("getInstantiatedChartIdentity accepts, for a ClusterProfile, a Flux source in any namespace", func() {
+			otherNamespace := randomString()
+			repositoryURL := `{{ "gitrepository" }}://` + otherNamespace + "/repo/chart"
+
+			instantiatedChart, err := instantiateChartWithRepositoryURL(configv1beta1.ClusterProfileKind, repositoryURL)
+			Expect(err).To(BeNil())
+			Expect(instantiatedChart.RepositoryURL).To(Equal("gitrepository://" + otherNamespace + "/repo/chart"))
+		})
+	})
+
 	It("getInstantiatedChartIdentity returns instantiated HelmChart", func() {
 		helmChart := &configv1beta1.HelmChart{
 			ReleaseName: randomString(), ReleaseNamespace: randomString(),

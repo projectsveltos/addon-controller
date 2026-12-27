@@ -141,6 +141,41 @@ func isReferencingFluxSource(hc *configv1beta1.HelmChart) bool {
 		strings.HasPrefix(lowerRepoURL, fmt.Sprintf("%s://", bucketScheme))
 }
 
+// validateFluxSourceNamespace returns an error if clusterSummary is owned by a Profile and the
+// instantiated chart references a Flux source outside the Profile namespace.
+//
+// The Profile reconciler pins the namespace of a Flux source referenced by repositoryURL, but it
+// can only do so when the URL starts with the source scheme. A repositoryURL whose scheme is
+// produced by a template (e.g. {{ "gitrepository" }}://other/name/path) is not recognized as a
+// Flux source at that point, so its namespace is not pinned and only becomes a Flux source
+// once the template is instantiated. This must therefore be checked on the instantiated chart.
+// A ClusterProfile is admin-level and can reference a source in any namespace.
+func validateFluxSourceNamespace(clusterSummary *configv1beta1.ClusterSummary,
+	instantiatedChart *configv1beta1.HelmChart) error {
+
+	if !isReferencingFluxSource(instantiatedChart) {
+		return nil
+	}
+
+	owner, err := configv1beta1.GetProfileOwnerReference(clusterSummary)
+	if err != nil || owner.Kind != configv1beta1.ProfileKind {
+		return nil
+	}
+
+	sourceRef, _, err := getReferencedFluxSourceFromURL(instantiatedChart)
+	if err != nil {
+		return err
+	}
+
+	if sourceRef.Namespace != clusterSummary.Namespace {
+		return fmt.Errorf("profile %s/%s can only reference a Flux source in its own namespace. "+
+			"repositoryURL %q references namespace %q",
+			clusterSummary.Namespace, owner.Name, instantiatedChart.RepositoryURL, sourceRef.Namespace)
+	}
+
+	return nil
+}
+
 func getReferencedFluxSourceFromURL(hc *configv1beta1.HelmChart) (*corev1.ObjectReference, string, error) {
 	const repoURLParts = 2
 	parts := strings.SplitN(hc.RepositoryURL, "://", repoURLParts)

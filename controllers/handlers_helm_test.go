@@ -505,7 +505,7 @@ var _ = Describe("HandlersHelm", func() {
 		}
 
 		// Deployed previously with no patches configured.
-		noPatchesHash, err := controllers.GetHelmChartPatchesHash(context.TODO(), clusterSummary,
+		noPatchesHash, err := controllers.GetHelmChartPatchesHash(context.TODO(), clusterSummary, nil,
 			textlogger.NewLogger(textlogger.NewConfig()))
 		Expect(err).To(BeNil())
 
@@ -616,12 +616,12 @@ var _ = Describe("HandlersHelm", func() {
 			},
 		}
 
-		storedFormat, err := controllers.GetPatchesHash(context.TODO(), clusterSummary,
+		storedFormat, err := controllers.GetPatchesHash(context.TODO(), clusterSummary, nil,
 			textlogger.NewLogger(textlogger.NewConfig()))
 		Expect(err).To(BeNil())
 		Expect(storedFormat).ToNot(BeEmpty())
 
-		comparisonFormat, err := controllers.GetHelmChartPatchesHash(context.TODO(), clusterSummary,
+		comparisonFormat, err := controllers.GetHelmChartPatchesHash(context.TODO(), clusterSummary, nil,
 			textlogger.NewLogger(textlogger.NewConfig()))
 		Expect(err).To(BeNil())
 
@@ -667,7 +667,7 @@ var _ = Describe("HandlersHelm", func() {
 			clusterSummary, nil, textlogger.NewLogger(textlogger.NewConfig()))
 		Expect(err).To(BeNil())
 
-		storedPatchesHash, err := controllers.GetHelmChartPatchesHash(context.TODO(), clusterSummary,
+		storedPatchesHash, err := controllers.GetHelmChartPatchesHash(context.TODO(), clusterSummary, nil,
 			textlogger.NewLogger(textlogger.NewConfig()))
 		Expect(err).To(BeNil())
 
@@ -690,6 +690,111 @@ var _ = Describe("HandlersHelm", func() {
 		Expect(controllers.ShouldUpgrade(context.TODO(), currentRelease, requestChart,
 			controllers.NewDeploymentContext(clusterSummary, nil, nil),
 			textlogger.NewLogger(textlogger.NewConfig()))).To(BeFalse())
+	})
+
+	It("getHelmChartHashes hashes the patches from the templateResourceRefs copy passed in, "+
+		"so a change made during the run is seen by the next reconciliation", func() {
+		// Regression test: deployHelmCharts reads the templateResourceRefs once, before the first chart,
+		// and every chart is deployed with patches instantiated from that copy. The patches hash stored
+		// in the status used to be computed from a fresh read: a ConfigMap changed while the first chart
+		// was being deployed ended up in the hash of the second chart, which was deployed with the old
+		// content. The next reconciliation found the hashes equal and never upgraded.
+		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: clusterSummary.Spec.ClusterNamespace}}
+		Expect(testEnv.Create(context.TODO(), ns)).To(Succeed())
+		Expect(waitForObject(context.TODO(), testEnv.Client, ns)).To(Succeed())
+
+		cluster := &clusterv1.Cluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      clusterSummary.Spec.ClusterName,
+				Namespace: clusterSummary.Spec.ClusterNamespace,
+			},
+		}
+		Expect(testEnv.Create(context.TODO(), cluster)).To(Succeed())
+		Expect(waitForObject(context.TODO(), testEnv.Client, cluster)).To(Succeed())
+
+		versions := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: clusterSummary.Spec.ClusterNamespace,
+				Name:      randomString(),
+			},
+			Data: map[string]string{"image": "app:1"},
+		}
+		Expect(testEnv.Create(context.TODO(), versions)).To(Succeed())
+		Expect(waitForObject(context.TODO(), testEnv.Client, versions)).To(Succeed())
+
+		clusterSummary.Spec.ClusterProfileSpec.SyncMode = configv1beta1.SyncModeContinuous
+		clusterSummary.Spec.ClusterProfileSpec.TemplateResourceRefs = []configv1beta1.TemplateResourceRef{
+			{
+				Identifier: "Versions",
+				Resource: corev1.ObjectReference{
+					APIVersion: testV1APIVersion,
+					Kind:       testKindConfigMap,
+					Namespace:  versions.Namespace,
+					Name:       versions.Name,
+				},
+			},
+		}
+		clusterSummary.Spec.ClusterProfileSpec.Patches = []libsveltosv1beta1.Patch{
+			{
+				Patch: `image: {{ (getResource "Versions").data.image }}`,
+				Target: &libsveltosv1beta1.PatchSelector{
+					Kind: testKindDeployment,
+				},
+			},
+		}
+
+		logger := textlogger.NewLogger(textlogger.NewConfig())
+
+		// What deployHelmCharts does: the templateResourceRefs are read once, before the first chart.
+		snapshot, err := controllers.CollectTemplateResourceRefs(context.TODO(), clusterSummary)
+		Expect(err).To(BeNil())
+		runCtx := controllers.NewDeploymentContext(clusterSummary, nil, snapshot)
+
+		// The ConfigMap changes while the first chart is being deployed.
+		Expect(testEnv.Get(context.TODO(), types.NamespacedName{Namespace: versions.Namespace, Name: versions.Name},
+			versions)).To(Succeed())
+		versions.Data["image"] = "app:2"
+		Expect(testEnv.Update(context.TODO(), versions)).To(Succeed())
+
+		// The second chart: the hash stored in the status must be the one of what is deployed (app:1).
+		requestChart := &configv1beta1.HelmChart{
+			ReleaseName:      testReleaseNameNginxLatest,
+			ReleaseNamespace: testNginxRepo,
+			ChartVersion:     testChartVersion100,
+			HelmChartAction:  configv1beta1.HelmChartActionInstall,
+		}
+		valuesHash, patchesHash, err := controllers.GetHelmChartHashes(context.TODO(), requestChart, runCtx, logger)
+		Expect(err).To(BeNil())
+
+		deployedPatchesHash, err := controllers.GetHelmChartPatchesHash(context.TODO(), clusterSummary, snapshot, logger)
+		Expect(err).To(BeNil())
+		Expect(patchesHash).To(Equal(deployedPatchesHash))
+
+		// The next reconciliation reads the ConfigMap again and finds app:2.
+		nextSnapshot, err := controllers.CollectTemplateResourceRefs(context.TODO(), clusterSummary)
+		Expect(err).To(BeNil())
+		wantedPatchesHash, err := controllers.GetHelmChartPatchesHash(context.TODO(), clusterSummary, nextSnapshot, logger)
+		Expect(err).To(BeNil())
+		Expect(patchesHash).ToNot(Equal(wantedPatchesHash))
+
+		clusterSummary.Status.HelmReleaseSummaries = []configv1beta1.HelmChartSummary{
+			{
+				ReleaseName:      testReleaseNameNginxLatest,
+				ReleaseNamespace: testNginxRepo,
+				ValuesHash:       valuesHash,
+				PatchesHash:      patchesHash,
+				Status:           configv1beta1.HelmChartStatusManaging,
+			},
+		}
+
+		currentRelease := &controllers.ReleaseInfo{
+			Status:       releasecommon.StatusDeployed.String(),
+			ChartVersion: testChartVersion100,
+			FullValues:   map[string]interface{}{testReplicaCountKey: 1},
+		}
+
+		Expect(controllers.ShouldUpgrade(context.TODO(), currentRelease, requestChart,
+			controllers.NewDeploymentContext(clusterSummary, nil, nextSnapshot), logger)).To(BeTrue())
 	})
 
 	It("UpdateStatusForeferencedHelmReleases updates ClusterSummary.Status.HelmReleaseSummaries", func() {

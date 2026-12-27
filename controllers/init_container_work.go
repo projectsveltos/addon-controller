@@ -184,7 +184,7 @@ func updateClusterSummaryHelmHashes(ctx context.Context, directClient client.Cli
 		// PatchesHash is one value for the whole ClusterProfileSpec.Patches list, shared across
 		// every chart (same as buildReferencedHelmReleaseSummaries), so it's computed once here,
 		// not per chart.
-		patchesHash, err := getHelmChartPatchesHash(hashCtx, currentClusterSummary, logger)
+		patchesHash, err := getHelmChartPatchesHash(hashCtx, currentClusterSummary, mgmtResources, logger)
 		if err != nil {
 			logger.V(logs.LogInfo).Error(err, "failed to get helm patches hash")
 			return err

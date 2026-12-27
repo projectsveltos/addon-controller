@@ -123,7 +123,7 @@ var _ = Describe("Init container work", func() {
 
 		logger := textlogger.NewLogger(textlogger.NewConfig())
 
-		expectedPatchesHash, err := controllers.GetHelmChartPatchesHash(context.TODO(), currentClusterSummary, logger)
+		expectedPatchesHash, err := controllers.GetHelmChartPatchesHash(context.TODO(), currentClusterSummary, nil, logger)
 		Expect(err).To(BeNil())
 		Expect(expectedPatchesHash).ToNot(Equal([]byte("stale-patches-hash")))
 

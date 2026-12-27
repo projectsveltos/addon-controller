@@ -3281,7 +3281,7 @@ func shouldUpgrade(ctx context.Context, currentRelease *releaseInfo, instantiate
 		return false
 	}
 
-	currentPatchesHash, err := getHelmChartPatchesHash(ctx, dCtx.clusterSummary, logger)
+	currentPatchesHash, err := getHelmChartPatchesHash(ctx, dCtx.clusterSummary, dCtx.mgmtResources, logger)
 	if err != nil {
 		logger.V(logs.LogInfo).Info(fmt.Sprintf("failed to get current patches hash: %v", err))
 		currentPatchesHash = []byte("")
@@ -5071,7 +5071,7 @@ func getHelmChartHashes(ctx context.Context, requestedChart *configv1beta1.HelmC
 		return nil, nil, err
 	}
 
-	patchesHash, err = getHelmChartPatchesHash(ctx, dCtx.clusterSummary, logger)
+	patchesHash, err = getHelmChartPatchesHash(ctx, dCtx.clusterSummary, dCtx.mgmtResources, logger)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -5220,10 +5220,14 @@ func clearStaleOutdatedVersionInfo(clusterSummary *configv1beta1.ClusterSummary,
 // stores in HelmChartSummary.PatchesHash (getPatchesHash already returns a hex-encoded sha256 digest), so
 // the two are directly comparable. Do not hash patchesHash again here, that would compare a hex(sha256(...))
 // value against a sha256(hex(sha256(...))) value, which can never be equal regardless of whether patches changed.
+//
+// mgmtResources must be the templateResourceRefs copy the patches are (or were) deployed from: reading
+// the resources again here would let a change made while the charts are being deployed end up in the
+// stored hash, though not in what was deployed, and the next reconciliation would never upgrade.
 func getHelmChartPatchesHash(ctx context.Context, clusterSummary *configv1beta1.ClusterSummary,
-	logger logr.Logger) ([]byte, error) {
+	mgmtResources map[string]*unstructured.Unstructured, logger logr.Logger) ([]byte, error) {
 
-	patchesHash, err := getPatchesHash(ctx, clusterSummary, logger)
+	patchesHash, err := getPatchesHash(ctx, clusterSummary, mgmtResources, logger)
 	if err != nil {
 		return nil, err
 	}

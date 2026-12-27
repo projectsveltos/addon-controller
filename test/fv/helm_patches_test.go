@@ -56,9 +56,9 @@ var _ = Describe("Helm with patches", func() {
 				types.NamespacedName{Name: clusterProfile.Name}, currentClusterProfile)).To(Succeed())
 			currentClusterProfile.Spec.HelmCharts = []configv1beta1.HelmChart{
 				{
-					RepositoryURL:    "https://argoproj.github.io/argo-helm",
-					RepositoryName:   "argo",
-					ChartName:        "argo/argo-cd",
+					RepositoryURL:    argocdRepoURL,
+					RepositoryName:   argocdRepoName,
+					ChartName:        argocdChartName,
 					ChartVersion:     argocdChartVersion,
 					ReleaseName:      argocdName,
 					ReleaseNamespace: argocdName,

@@ -19,6 +19,7 @@ package controllers_test
 import (
 	"bytes"
 	"context"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,6 +37,128 @@ import (
 	"github.com/projectsveltos/addon-controller/controllers"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
 )
+
+const (
+	testRunningVersion  = "v1.19.0"
+	testPreviousVersion = "v1.18.0"
+	testStaleHashPrefix = "stale-hash-"
+)
+
+// initTestState describes what the ClusterSummary status recorded before the init container runs.
+type initTestState struct {
+	hashComputedBy string
+	// deployedChartVersion is the chart version recorded in HelmReleaseSummaries
+	deployedChartVersion string
+	// noHelmHash is true when the Helm feature has no hash, as after drift was detected
+	noHelmHash bool
+}
+
+// createClusterSummaryForInit creates, in envtest, a ClusterSummary with one Helm chart (version
+// testChartVersion100) whose Helm feature is Provisioned. The hashes stored in the status are stale, as if
+// computed by a different hash implementation, and state decides what else is recorded.
+func createClusterSummaryForInit(state initTestState) *configv1beta1.ClusterSummary {
+	clusterNamespace := randomString()
+
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: clusterNamespace}}
+	Expect(testEnv.Create(context.TODO(), ns)).To(Succeed())
+	Expect(waitForObject(context.TODO(), testEnv.Client, ns)).To(Succeed())
+
+	cluster := &clusterv1.Cluster{
+		ObjectMeta: metav1.ObjectMeta{Name: randomString(), Namespace: clusterNamespace},
+	}
+	Expect(testEnv.Create(context.TODO(), cluster)).To(Succeed())
+	Expect(waitForObject(context.TODO(), testEnv.Client, cluster)).To(Succeed())
+
+	requestChart := configv1beta1.HelmChart{
+		RepositoryURL:    testRepoURLNginxStable,
+		RepositoryName:   testRepoNameNginxStable,
+		ChartName:        testChartNameNginxIngress,
+		ReleaseName:      testReleaseNameNginxLatest,
+		ReleaseNamespace: testNginxRepo,
+		ChartVersion:     testChartVersion100,
+		HelmChartAction:  configv1beta1.HelmChartActionInstall,
+	}
+
+	clusterSummary := &configv1beta1.ClusterSummary{
+		ObjectMeta: metav1.ObjectMeta{Name: randomString(), Namespace: clusterNamespace},
+		Spec: configv1beta1.ClusterSummarySpec{
+			ClusterNamespace: clusterNamespace,
+			ClusterName:      cluster.Name,
+			ClusterType:      libsveltosv1beta1.ClusterTypeCapi,
+			ClusterProfileSpec: configv1beta1.Spec{
+				SyncMode:   configv1beta1.SyncModeContinuousWithDriftDetection,
+				HelmCharts: []configv1beta1.HelmChart{requestChart},
+			},
+		},
+	}
+	Expect(testEnv.Create(context.TODO(), clusterSummary)).To(Succeed())
+	Expect(waitForObject(context.TODO(), testEnv.Client, clusterSummary)).To(Succeed())
+
+	currentClusterSummary := &configv1beta1.ClusterSummary{}
+	Expect(testEnv.Get(context.TODO(),
+		types.NamespacedName{Namespace: clusterSummary.Namespace, Name: clusterSummary.Name},
+		currentClusterSummary)).To(Succeed())
+
+	currentClusterSummary.Status.FeatureSummaries = []configv1beta1.FeatureSummary{
+		{
+			FeatureID:      libsveltosv1beta1.FeatureHelm,
+			Status:         libsveltosv1beta1.FeatureStatusProvisioned,
+			Hash:           []byte(testStaleHashPrefix + "feature"),
+			HashComputedBy: state.hashComputedBy,
+		},
+	}
+	if state.noHelmHash {
+		currentClusterSummary.Status.FeatureSummaries[0].Hash = nil
+		currentClusterSummary.Status.FeatureSummaries[0].Status = libsveltosv1beta1.FeatureStatusProvisioning
+	}
+	currentClusterSummary.Status.HelmReleaseSummaries = []configv1beta1.HelmChartSummary{
+		{
+			ReleaseName:      requestChart.ReleaseName,
+			ReleaseNamespace: requestChart.ReleaseNamespace,
+			Status:           configv1beta1.HelmChartStatusManaging,
+			ValuesHash:       []byte(testStaleHashPrefix + "values"),
+			PatchesHash:      []byte(testStaleHashPrefix + "patches"),
+			ChartVersion:     state.deployedChartVersion,
+		},
+	}
+	Expect(testEnv.Status().Update(context.TODO(), currentClusterSummary)).To(Succeed())
+
+	Eventually(func() bool {
+		err := testEnv.Get(context.TODO(),
+			types.NamespacedName{Namespace: clusterSummary.Namespace, Name: clusterSummary.Name},
+			currentClusterSummary)
+		return err == nil && len(currentClusterSummary.Status.FeatureSummaries) == 1 &&
+			len(currentClusterSummary.Status.HelmReleaseSummaries) == 1
+	}, timeout, pollingInterval).Should(BeTrue())
+
+	return currentClusterSummary
+}
+
+// runInitContainer runs the init container work, running version, on the ClusterSummary and returns
+// the ClusterSummary as it is stored afterwards.
+func runInitContainer(clusterSummary *configv1beta1.ClusterSummary, version string) *configv1beta1.ClusterSummary {
+	logger := textlogger.NewLogger(textlogger.NewConfig())
+
+	Expect(controllers.UpdateClusterSummaryHelmHashes(context.TODO(), testEnv.Client, "", version,
+		clusterSummary, logger)).To(Succeed())
+
+	// Read from the API server: the cache could still hold the ClusterSummary as it was before the
+	// init container ran, which would make a check for hashes left alone pass for the wrong reason.
+	current := &configv1beta1.ClusterSummary{}
+	Expect(testEnv.GetAPIReader().Get(context.TODO(),
+		types.NamespacedName{Namespace: clusterSummary.Namespace, Name: clusterSummary.Name},
+		current)).To(Succeed())
+	return current
+}
+
+// expectHashesUntouched verifies the init container did not change any stored hash
+func expectHashesUntouched(clusterSummary *configv1beta1.ClusterSummary) {
+	Expect(clusterSummary.Status.FeatureSummaries).To(HaveLen(1))
+	Expect(string(clusterSummary.Status.FeatureSummaries[0].Hash)).To(Equal(testStaleHashPrefix + "feature"))
+	Expect(clusterSummary.Status.HelmReleaseSummaries).To(HaveLen(1))
+	Expect(string(clusterSummary.Status.HelmReleaseSummaries[0].ValuesHash)).To(Equal(testStaleHashPrefix + "values"))
+	Expect(string(clusterSummary.Status.HelmReleaseSummaries[0].PatchesHash)).To(Equal(testStaleHashPrefix + "patches"))
+}
 
 var _ = Describe("Init container work", func() {
 	It("updateClusterSummaryHelmHashes refreshes ValuesHash and PatchesHash without triggering a redeploy", func() {
@@ -115,11 +238,13 @@ var _ = Describe("Init container work", func() {
 			},
 		}
 		Expect(testEnv.Status().Update(context.TODO(), currentClusterSummary)).To(Succeed())
-		Eventually(func() error {
-			return testEnv.Get(context.TODO(),
+		// Wait for the cache to hold the status just written
+		Eventually(func() bool {
+			err := testEnv.Get(context.TODO(),
 				types.NamespacedName{Namespace: clusterSummary.Namespace, Name: clusterSummary.Name},
 				currentClusterSummary)
-		}, timeout, pollingInterval).Should(Succeed())
+			return err == nil && len(currentClusterSummary.Status.FeatureSummaries) == 1
+		}, timeout, pollingInterval).Should(BeTrue())
 
 		logger := textlogger.NewLogger(textlogger.NewConfig())
 
@@ -127,7 +252,7 @@ var _ = Describe("Init container work", func() {
 		Expect(err).To(BeNil())
 		Expect(expectedPatchesHash).ToNot(Equal([]byte("stale-patches-hash")))
 
-		Expect(controllers.UpdateClusterSummaryHelmHashes(context.TODO(), testEnv.Client, "",
+		Expect(controllers.UpdateClusterSummaryHelmHashes(context.TODO(), testEnv.Client, "", testRunningVersion,
 			currentClusterSummary, logger)).To(Succeed())
 
 		Eventually(func() bool {
@@ -155,6 +280,85 @@ var _ = Describe("Init container work", func() {
 			}
 		}
 	})
+
+	It("updateClusterSummaryHelmHashes refreshes the hashes and records the version when the hash was computed by another version",
+		func() {
+			clusterSummary := createClusterSummaryForInit(initTestState{hashComputedBy: testPreviousVersion})
+
+			current := runInitContainer(clusterSummary, testRunningVersion)
+
+			Expect(string(current.Status.FeatureSummaries[0].Hash)).ToNot(Equal(testStaleHashPrefix + "feature"))
+			Expect(current.Status.FeatureSummaries[0].HashComputedBy).To(Equal(testRunningVersion))
+			Expect(string(current.Status.HelmReleaseSummaries[0].ValuesHash)).ToNot(Equal(testStaleHashPrefix + "values"))
+		})
+
+	It("updateClusterSummaryHelmHashes refreshes the hashes when no version was recorded", func() {
+		clusterSummary := createClusterSummaryForInit(initTestState{})
+
+		current := runInitContainer(clusterSummary, testRunningVersion)
+
+		Expect(string(current.Status.FeatureSummaries[0].Hash)).ToNot(Equal(testStaleHashPrefix + "feature"))
+		Expect(current.Status.FeatureSummaries[0].HashComputedBy).To(Equal(testRunningVersion))
+	})
+
+	It("updateClusterSummaryHelmHashes leaves the hashes alone when they were computed by the running version", func() {
+		clusterSummary := createClusterSummaryForInit(initTestState{hashComputedBy: testRunningVersion})
+
+		current := runInitContainer(clusterSummary, testRunningVersion)
+
+		expectHashesUntouched(current)
+	})
+
+	It("updateClusterSummaryHelmHashes does not store a hash when the Helm feature has none", func() {
+		// No hash is what asks for the feature to be deployed, as when drift is detected
+		clusterSummary := createClusterSummaryForInit(initTestState{
+			hashComputedBy: testPreviousVersion,
+			noHelmHash:     true,
+		})
+
+		current := runInitContainer(clusterSummary, testRunningVersion)
+
+		Expect(current.Status.FeatureSummaries[0].Hash).To(BeEmpty())
+		Expect(current.Status.FeatureSummaries[0].Status).To(Equal(libsveltosv1beta1.FeatureStatusProvisioning))
+		Expect(string(current.Status.HelmReleaseSummaries[0].ValuesHash)).To(Equal(testStaleHashPrefix + "values"))
+		Expect(string(current.Status.HelmReleaseSummaries[0].PatchesHash)).To(Equal(testStaleHashPrefix + "patches"))
+	})
+
+	It("updateClusterSummaryHelmHashes does not trust a main or empty version", func() {
+		for _, version := range []string{"main", ""} {
+			clusterSummary := createClusterSummaryForInit(initTestState{hashComputedBy: version})
+
+			current := runInitContainer(clusterSummary, version)
+
+			Expect(string(current.Status.FeatureSummaries[0].Hash)).ToNot(Equal(testStaleHashPrefix + "feature"))
+			Expect(string(current.Status.HelmReleaseSummaries[0].ValuesHash)).ToNot(Equal(testStaleHashPrefix + "values"))
+		}
+	})
+
+	It("updateClusterSummaryHelmHashes leaves the hashes alone when the chart version changed since it was deployed",
+		func() {
+			// The profile asks for testChartVersion100, 0.9.0 is deployed
+			clusterSummary := createClusterSummaryForInit(initTestState{
+				hashComputedBy:       testPreviousVersion,
+				deployedChartVersion: "0.9.0",
+			})
+
+			current := runInitContainer(clusterSummary, testRunningVersion)
+
+			expectHashesUntouched(current)
+		})
+
+	It("updateClusterSummaryHelmHashes refreshes the hashes when the deployed chart version is the requested one",
+		func() {
+			clusterSummary := createClusterSummaryForInit(initTestState{
+				hashComputedBy:       testPreviousVersion,
+				deployedChartVersion: strings.TrimPrefix(testChartVersion100, "v"),
+			})
+
+			current := runInitContainer(clusterSummary, testRunningVersion)
+
+			Expect(string(current.Status.FeatureSummaries[0].Hash)).ToNot(Equal(testStaleHashPrefix + "feature"))
+		})
 
 	It("getInitWorkerCount uses one worker per instance, up to MaxInitWorkers", func() {
 		Expect(controllers.GetInitWorkerCount(0)).To(Equal(0))

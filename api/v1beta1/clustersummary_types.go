@@ -51,6 +51,13 @@ type FeatureSummary struct {
 	// +optional
 	Hash []byte `json:"hash,omitempty"`
 
+	// HashComputedBy is the Sveltos version of the addon-controller that computed Hash. When the
+	// addon-controller restarts running the same version the way Hash is computed cannot have
+	// changed, so Hash is kept as is. A different or missing value means Hash might have been
+	// computed differently and it is refreshed at startup, without redeploying.
+	// +optional
+	HashComputedBy string `json:"hashComputedBy,omitempty"`
+
 	// ReferenceHashes records, for each resource the feature configuration depends on (referenced
 	// ConfigMaps, Secrets and sources, templateResourceRefs), a short hash of its content at the time
 	// Hash was computed. Comparing it with the current content tells which resource changed when the

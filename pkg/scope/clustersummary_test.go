@@ -125,6 +125,51 @@ var _ = Describe("ClusterSummaryScope", func() {
 		Expect(clusterSummary.Status.FeatureSummaries[0].Status).To(Equal(libsveltosv1beta1.FeatureStatusProvisioned))
 	})
 
+	It("SetHashComputedBy records the version for the hash of a feature and SetFeatureStatus clears it with the hash", func() {
+		params := &scope.ClusterSummaryScopeParams{
+			Client:         c,
+			Profile:        clusterProfile,
+			ClusterSummary: clusterSummary,
+			Logger:         textlogger.NewLogger(textlogger.NewConfig()),
+		}
+
+		clusterSummaryScope, err := scope.NewClusterSummaryScope(params)
+		Expect(err).ToNot(HaveOccurred())
+
+		const version = "v1.19.0"
+
+		// Nothing to record when the feature does not exist yet
+		clusterSummaryScope.SetHashComputedBy(libsveltosv1beta1.FeatureHelm, version)
+		Expect(clusterSummary.Status.FeatureSummaries).To(BeEmpty())
+
+		failed := false
+		clusterSummaryScope.SetFeatureStatus(libsveltosv1beta1.FeatureHelm,
+			libsveltosv1beta1.FeatureStatusProvisioned, []byte(randomString()), &failed)
+		clusterSummaryScope.SetFeatureStatus(libsveltosv1beta1.FeatureResources,
+			libsveltosv1beta1.FeatureStatusProvisioned, []byte(randomString()), &failed)
+		clusterSummaryScope.SetHashComputedBy(libsveltosv1beta1.FeatureHelm, version)
+
+		for i := range clusterSummary.Status.FeatureSummaries {
+			fs := &clusterSummary.Status.FeatureSummaries[i]
+			if fs.FeatureID == libsveltosv1beta1.FeatureHelm {
+				Expect(fs.HashComputedBy).To(Equal(version))
+			} else {
+				Expect(fs.HashComputedBy).To(BeEmpty())
+			}
+		}
+
+		// The hash is gone: nothing computed it anymore
+		clusterSummaryScope.SetFeatureStatus(libsveltosv1beta1.FeatureHelm,
+			libsveltosv1beta1.FeatureStatusProvisioning, nil, nil)
+		clusterSummaryScope.SetHashComputedBy(libsveltosv1beta1.FeatureHelm, version)
+		for i := range clusterSummary.Status.FeatureSummaries {
+			if clusterSummary.Status.FeatureSummaries[i].FeatureID == libsveltosv1beta1.FeatureHelm {
+				Expect(clusterSummary.Status.FeatureSummaries[i].Hash).To(BeEmpty())
+				Expect(clusterSummary.Status.FeatureSummaries[i].HashComputedBy).To(BeEmpty())
+			}
+		}
+	})
+
 	It("SetFailureMessage updates ClusterSummary Status FeatureSummary when not nil", func() {
 		params := &scope.ClusterSummaryScopeParams{
 			Client:         c,

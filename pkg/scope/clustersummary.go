@@ -150,6 +150,10 @@ func (s *ClusterSummaryScope) updateFeatureSummary(featureSummary *configv1beta1
 	previousHash := featureSummary.Hash
 	featureSummary.Status = status
 	featureSummary.Hash = hash
+	if len(hash) == 0 {
+		// There is no hash anymore, so nothing was computed by any version
+		featureSummary.HashComputedBy = ""
+	}
 	s.syncReferenceHashes(featureSummary, previousHash)
 
 	// In DryRun mode we always get an error back. Do not increase ConsecutiveFailures
@@ -193,6 +197,23 @@ func (s *ClusterSummaryScope) SetFeatureStatus(featureID libsveltosv1beta1.Featu
 	s.syncReferenceHashes(&featureSummary, nil)
 
 	s.ClusterSummary.Status.FeatureSummaries = append(s.ClusterSummary.Status.FeatureSummaries, featureSummary)
+}
+
+// SetHashComputedBy records the addon-controller version that computed the hash of a feature.
+// It must be called after SetFeatureStatus, with the hash that was just stored. It does nothing when
+// the feature has no hash.
+func (s *ClusterSummaryScope) SetHashComputedBy(featureID libsveltosv1beta1.FeatureID, version string) {
+	for i := range s.ClusterSummary.Status.FeatureSummaries {
+		featureSummary := &s.ClusterSummary.Status.FeatureSummaries[i]
+		if featureSummary.FeatureID != featureID {
+			continue
+		}
+
+		if len(featureSummary.Hash) != 0 {
+			featureSummary.HashComputedBy = version
+		}
+		return
+	}
 }
 
 // ResetConsecutiveFailures reset status consecutiveFailures

@@ -5843,6 +5843,14 @@ func getInstantiatedChartIdentity(ctx context.Context, dCtx *deploymentContext,
 
 	instantiatedChart.Values = values
 
+	// The namespace of a Flux source referenced by a Profile is pinned before templates are
+	// instantiated. Check it again, as instantiation can produce a Flux source reference.
+	if err := validateFluxSourceNamespace(dCtx.clusterSummary, instantiatedChart); err != nil {
+		msg := fmt.Sprintf("failed to instantiated template: %v", err)
+		logger.V(logs.LogInfo).Info(msg)
+		return nil, &configv1beta1.TemplateInstantiationError{Message: msg}
+	}
+
 	return instantiatedChart, nil
 }
 

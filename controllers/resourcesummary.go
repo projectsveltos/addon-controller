@@ -256,28 +256,19 @@ func deployDriftDetectionCRDs(ctx context.Context, clusterNamespace, clusterName
 		return nil
 	}
 
-	var err error
-	cacheMgr := clustercache.GetManager()
-	remoteConfig, err := cacheMgr.GetKubernetesRestConfig(ctx, getManagementClusterClient(), clusterNamespace,
-		clusterName, "", "", clusterType, logger)
-	if err != nil {
-		logger.V(logs.LogInfo).Error(err, "failed to get cluster rest config")
-		return err
-	}
-
 	logger.V(logs.LogDebug).Info("deploy debuggingConfiguration CRD")
 
 	// Deploy DebuggingConfiguration CRD
-	err = deployDebuggingConfigurationCRD(ctx, remoteConfig, clusterNamespace, clusterName, applicant,
-		featureID, isPullMode, logger)
+	err := deployDebuggingConfigurationCRD(ctx, clusterNamespace, clusterName, applicant,
+		featureID, clusterType, isPullMode, logger)
 	if err != nil {
 		return err
 	}
 
 	logger.V(logs.LogDebug).Info("deploy resourceSummary CRD")
 	// Deploy ResourceSummary CRD
-	err = deployResourceSummaryCRD(ctx, remoteConfig, clusterNamespace, clusterName, applicant,
-		featureID, isPullMode, logger)
+	err = deployResourceSummaryCRD(ctx, clusterNamespace, clusterName, applicant,
+		featureID, clusterType, isPullMode, logger)
 	if err != nil {
 		return err
 	}
@@ -286,8 +277,9 @@ func deployDriftDetectionCRDs(ctx context.Context, clusterNamespace, clusterName
 }
 
 // deployDebuggingConfigurationCRD deploys DebuggingConfiguration CRD in remote cluster
-func deployDebuggingConfigurationCRD(ctx context.Context, remoteRestConfig *rest.Config,
-	clusterNamespace, clusterName, applicant, featureID string, isPullMode bool, logger logr.Logger) error {
+func deployDebuggingConfigurationCRD(ctx context.Context,
+	clusterNamespace, clusterName, applicant, featureID string, clusterType libsveltosv1beta1.ClusterType,
+	isPullMode bool, logger logr.Logger) error {
 
 	u, err := k8s_utils.GetUnstructured(crd.GetDebuggingConfigurationCRDYAML())
 	if err != nil {
@@ -310,12 +302,16 @@ func deployDebuggingConfigurationCRD(ctx context.Context, remoteRestConfig *rest
 		return nil
 	}
 
-	return deployUnstructuredResources(ctx, remoteRestConfig, []*unstructured.Unstructured{u}, logger)
+	// Goes through the cluster cache, like the rest of the drift-detection-manager resources: the discovery
+	// of the managed cluster is not repeated at every call.
+	return deployUnstructuredResourcesToManagedCluster(ctx, clusterNamespace, clusterName, clusterType,
+		[]*unstructured.Unstructured{u}, logger)
 }
 
 // deployResourceSummaryCRD deploys ResourceSummary CRD in remote cluster
-func deployResourceSummaryCRD(ctx context.Context, remoteRestConfig *rest.Config,
-	clusterNamespace, clusterName, applicant, featureID string, isPullMode bool, logger logr.Logger) error {
+func deployResourceSummaryCRD(ctx context.Context,
+	clusterNamespace, clusterName, applicant, featureID string, clusterType libsveltosv1beta1.ClusterType,
+	isPullMode bool, logger logr.Logger) error {
 
 	rsCRD, err := k8s_utils.GetUnstructured(crd.GetResourceSummaryCRDYAML())
 	if err != nil {
@@ -337,7 +333,8 @@ func deployResourceSummaryCRD(ctx context.Context, remoteRestConfig *rest.Config
 		return nil
 	}
 
-	return deployUnstructuredResources(ctx, remoteRestConfig, []*unstructured.Unstructured{rsCRD}, logger)
+	return deployUnstructuredResourcesToManagedCluster(ctx, clusterNamespace, clusterName, clusterType,
+		[]*unstructured.Unstructured{rsCRD}, logger)
 }
 
 func prepareDriftDetectionManagerYAML(driftDetectionManagerYAML, clusterNamespace, clusterName, mode string,

@@ -283,6 +283,7 @@ var (
 var (
 	DeployDebuggingConfigurationCRD                  = deployDebuggingConfigurationCRD
 	DeployResourceSummaryCRD                         = deployResourceSummaryCRD
+	DeployDriftDetectionCRDs                         = deployDriftDetectionCRDs
 	DeployDriftDetectionManagerInCluster             = deployDriftDetectionManagerInCluster
 	DeployUnstructuredResources                      = deployUnstructuredResources
 	GetAgentFieldManager                             = getAgentFieldManager

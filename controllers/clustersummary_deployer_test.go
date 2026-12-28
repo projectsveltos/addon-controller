@@ -46,6 +46,23 @@ import (
 	fakedeployer "github.com/projectsveltos/libsveltos/lib/deployer/fake"
 )
 
+// optionsRecorderDeployer wraps a deployer and records the options of the last Deploy call
+type optionsRecorderDeployer struct {
+	deployer.DeployerInterface
+	options     deployer.Options
+	deployCalls int
+}
+
+func (d *optionsRecorderDeployer) Deploy(ctx context.Context, clusterNamespace, clusterName, applicant, featureID string,
+	clusterType libsveltosv1beta1.ClusterType, cleanup bool, f deployer.RequestHandler, m deployer.MetricHandler,
+	o deployer.Options) error {
+
+	d.options = o
+	d.deployCalls++
+	return d.DeployerInterface.Deploy(ctx, clusterNamespace, clusterName, applicant, featureID, clusterType,
+		cleanup, f, m, o)
+}
+
 var _ = Describe("ClustersummaryDeployer", func() {
 	var logger logr.Logger
 	var clusterProfile *configv1beta1.ClusterProfile
@@ -547,6 +564,37 @@ var _ = Describe("ClustersummaryDeployer", func() {
 		key := deployer.GetKey(clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
 			clusterSummary.Name, string(libsveltosv1beta1.FeatureResources), libsveltosv1beta1.ClusterTypeCapi, false)
 		Expect(dep.IsKeyInProgress(key)).To(BeTrue())
+	})
+
+	It("proceedDeployingFeature requeues on completion in push mode, not in pull mode", func() {
+		initObjects := []client.Object{
+			clusterSummary,
+			clusterProfile,
+			cluster,
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(initObjects...).WithObjects(initObjects...).Build()
+
+		f := controllers.GetHandlersForFeature(libsveltosv1beta1.FeatureResources)
+		hash := []byte(randomString())
+
+		// In pull mode the request only prepares the configuration for the agent. Requeueing as soon as it
+		// completes would read the request result before the agent is done, so the agent failures would never
+		// be counted. Only in push mode the request is the whole deployment.
+		for _, isPullMode := range []bool{false, true} {
+			clusterSummaryScope := getClusterSummaryScope(c, logger, clusterProfile, clusterSummary)
+			dep := &optionsRecorderDeployer{
+				DeployerInterface: fakedeployer.GetClient(context.TODO(), logger, c),
+			}
+			reconciler := getClusterSummaryReconciler(c, dep)
+
+			err := controllers.ProceedDeployingFeature(reconciler, context.TODO(), clusterSummaryScope, f,
+				isPullMode, false, hash, logger)
+			Expect(err).ToNot(BeNil())
+			Expect(err.Error()).To(Equal("request is queued"))
+
+			Expect(dep.deployCalls).To(Equal(1))
+			Expect(dep.options.OnComplete != nil).To(Equal(!isPullMode))
+		}
 	})
 
 	It("undeployFeature when feature is removed, does nothing", func() {

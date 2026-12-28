@@ -47,6 +47,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
@@ -112,6 +113,10 @@ const (
 
 	rateLimiterBaseDelay = 1 * time.Second
 	rateLimiterMaxDelay  = 5 * time.Minute
+
+	// completionEventsBufferSize is the capacity of the channel the deployer completion callbacks write to.
+	// When it is full events are dropped: the ClusterSummary is then reconciled at its next requeue.
+	completionEventsBufferSize = 1024
 )
 
 // ClusterSummaryReconciler reconciles a ClusterSummary object
@@ -137,6 +142,10 @@ type ClusterSummaryReconciler struct {
 
 	DeletedInstances   map[types.NamespacedName]time.Time
 	NextReconcileTimes map[types.NamespacedName]reconcileCooldown // in-memory cooldown, survives status-patch conflicts
+
+	// completionEvents is fed by onDeployerCompletion: each event requeues the ClusterSummary whose
+	// deployer request just finished
+	completionEvents chan event.GenericEvent
 }
 
 // reconcileCooldown tracks when a ClusterSummary may next be reconciled and the spec
@@ -886,6 +895,8 @@ func (r *ClusterSummaryReconciler) remainingCooldown(
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *ClusterSummaryReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager) error {
+	r.completionEvents = make(chan event.GenericEvent, completionEventsBufferSize)
+
 	c, err := ctrl.NewControllerManagedBy(mgr).
 		For(&configv1beta1.ClusterSummary{},
 			builder.WithPredicates(
@@ -916,6 +927,7 @@ func (r *ClusterSummaryReconciler) SetupWithManager(ctx context.Context, mgr ctr
 				ProfileUnpausedPredicate(mgr.GetLogger().WithValues("predicate", "profileunpausedpredicate")),
 			),
 		).
+		WatchesRawSource(source.Channel(r.completionEvents, &handler.EnqueueRequestForObject{})).
 		Watches(&corev1.ConfigMap{},
 			handler.EnqueueRequestsFromMapFunc(r.requeueClusterSummaryForReference),
 			builder.WithPredicates(
@@ -2248,6 +2260,33 @@ func (r *ClusterSummaryReconciler) expireCooldown(key types.NamespacedName) {
 	if cooldown, ok := r.NextReconcileTimes[key]; ok {
 		cooldown.Until = time.Now()
 		r.NextReconcileTimes[key] = cooldown
+	}
+}
+
+// onDeployerCompletion is the deployer.Options.OnComplete callback: it runs when a deployer request of a
+// ClusterSummary has stored its result, whether it succeeded or failed. The ClusterSummary is requeued right
+// away. The cooldown set when the request was queued, and for a cleanup the deleted instance throttling, are
+// expired first: otherwise the reconciliation would be skipped and the result would be picked up only at the
+// next requeue.
+// It must not block: the deployer worker proceeds to the next request only after this returns.
+func (r *ClusterSummaryReconciler) onDeployerCompletion(
+	completion deployer.CompletionEvent, //nolint: gocritic // signature is set by deployer.CompletionCallback
+) {
+
+	key := types.NamespacedName{Namespace: completion.ClusterNamespace, Name: completion.Applicant}
+
+	r.expireCooldown(key)
+	if completion.Cleanup {
+		r.expireDeletedInstance(key)
+	}
+
+	clusterSummary := &configv1beta1.ClusterSummary{
+		ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name},
+	}
+	select {
+	case r.completionEvents <- event.GenericEvent{Object: clusterSummary}:
+	default:
+		// Channel full: the ClusterSummary is reconciled at its next requeue
 	}
 }
 

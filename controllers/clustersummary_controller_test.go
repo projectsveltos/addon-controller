@@ -40,6 +40,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
@@ -48,6 +49,7 @@ import (
 	"github.com/projectsveltos/addon-controller/lib/clusterops"
 	"github.com/projectsveltos/addon-controller/pkg/scope"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
+	"github.com/projectsveltos/libsveltos/lib/deployer"
 	fakedeployer "github.com/projectsveltos/libsveltos/lib/deployer/fake"
 	libsveltosset "github.com/projectsveltos/libsveltos/lib/set"
 )
@@ -756,6 +758,89 @@ var _ = Describe("ClustersummaryController", func() {
 			}
 			return currentDependent.Annotations["projectsveltos.io/retrigger"]
 		}, timeout, pollingInterval).ShouldNot(BeEmpty())
+	})
+
+	It("onDeployerCompletion expires the cooldown and requeues the ClusterSummary", func() {
+		key := types.NamespacedName{Namespace: namespace, Name: randomString()}
+		completionEvents := make(chan event.GenericEvent, 1)
+
+		reconciler := &controllers.ClusterSummaryReconciler{
+			PolicyMux: sync.Mutex{},
+			NextReconcileTimes: map[types.NamespacedName]controllers.ReconcileCooldown{
+				key: {Until: time.Now().Add(time.Hour), Generation: 1},
+			},
+			DeletedInstances: map[types.NamespacedName]time.Time{key: time.Now()},
+		}
+		controllers.SetCompletionEvents(reconciler, completionEvents)
+
+		controllers.OnDeployerCompletion(reconciler, deployer.CompletionEvent{
+			ClusterNamespace: key.Namespace,
+			Applicant:        key.Name,
+			FeatureID:        string(libsveltosv1beta1.FeatureHelm),
+			ClusterType:      libsveltosv1beta1.ClusterTypeCapi,
+		})
+
+		reconciler.PolicyMux.Lock()
+		cooldown, ok := reconciler.NextReconcileTimes[key]
+		_, deletedInstanceFound := reconciler.DeletedInstances[key]
+		reconciler.PolicyMux.Unlock()
+		Expect(ok).To(BeTrue())
+		Expect(cooldown.Until.After(time.Now())).To(BeFalse())
+		// A deploy request does not touch the deleted instances throttling
+		Expect(deletedInstanceFound).To(BeTrue())
+
+		Expect(completionEvents).To(Receive(WithTransform(func(e event.GenericEvent) types.NamespacedName {
+			return types.NamespacedName{Namespace: e.Object.GetNamespace(), Name: e.Object.GetName()}
+		}, Equal(key))))
+	})
+
+	It("onDeployerCompletion for a cleanup also expires the deleted instance throttling", func() {
+		key := types.NamespacedName{Namespace: namespace, Name: randomString()}
+		completionEvents := make(chan event.GenericEvent, 1)
+
+		reconciler := &controllers.ClusterSummaryReconciler{
+			PolicyMux:          sync.Mutex{},
+			NextReconcileTimes: make(map[types.NamespacedName]controllers.ReconcileCooldown),
+			DeletedInstances:   map[types.NamespacedName]time.Time{key: time.Now()},
+		}
+		controllers.SetCompletionEvents(reconciler, completionEvents)
+
+		controllers.OnDeployerCompletion(reconciler, deployer.CompletionEvent{
+			ClusterNamespace: key.Namespace,
+			Applicant:        key.Name,
+			Cleanup:          true,
+			Err:              errors.New("failed to undeploy"),
+		})
+
+		reconciler.PolicyMux.Lock()
+		_, deletedInstanceFound := reconciler.DeletedInstances[key]
+		reconciler.PolicyMux.Unlock()
+		Expect(deletedInstanceFound).To(BeFalse())
+		Expect(completionEvents).To(Receive())
+	})
+
+	It("onDeployerCompletion does not block when the channel is full", func() {
+		key := types.NamespacedName{Namespace: namespace, Name: randomString()}
+		completionEvents := make(chan event.GenericEvent, 1)
+		completionEvents <- event.GenericEvent{Object: &configv1beta1.ClusterSummary{}}
+
+		reconciler := &controllers.ClusterSummaryReconciler{
+			PolicyMux:          sync.Mutex{},
+			NextReconcileTimes: make(map[types.NamespacedName]controllers.ReconcileCooldown),
+			DeletedInstances:   make(map[types.NamespacedName]time.Time),
+		}
+		controllers.SetCompletionEvents(reconciler, completionEvents)
+
+		done := make(chan struct{})
+		go func() {
+			defer GinkgoRecover()
+			defer close(done)
+			controllers.OnDeployerCompletion(reconciler, deployer.CompletionEvent{
+				ClusterNamespace: key.Namespace,
+				Applicant:        key.Name,
+			})
+		}()
+		Eventually(done, timeout, pollingInterval).Should(BeClosed())
 	})
 
 	It("getPrerequisiteClusterSummaryKeys returns the ClusterSummaries of the profiles it depends on", func() {

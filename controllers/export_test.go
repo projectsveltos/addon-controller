@@ -29,6 +29,7 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
@@ -40,6 +41,12 @@ import (
 // field is only otherwise set by SetupWithManager.
 func SetEventRecorder(r *ClusterSummaryReconciler, recorder events.EventRecorder) {
 	r.eventRecorder = recorder
+}
+
+// SetCompletionEvents injects the channel the deployer completion callback writes to, since the
+// field is only otherwise set by SetupWithManager.
+func SetCompletionEvents(r *ClusterSummaryReconciler, completionEvents chan event.GenericEvent) {
+	r.completionEvents = completionEvents
 }
 
 const (
@@ -100,6 +107,7 @@ var (
 	UpdateFeatureStatus                  = (*ClusterSummaryReconciler).updateFeatureStatus
 	UpdateStatusWithMissingLicenseError  = (*ClusterSummaryReconciler).updateStatusWithMissingLicenseError
 	DeployFeature                        = (*ClusterSummaryReconciler).deployFeature
+	ProceedDeployingFeature              = (*ClusterSummaryReconciler).proceedDeployingFeature
 	SetLastHandledRequest                = (*ClusterSummaryReconciler).setLastHandledRequest
 	UndeployFeature                      = (*ClusterSummaryReconciler).undeployFeature
 	GetCurrentReferences                 = (*ClusterSummaryReconciler).getCurrentReferences
@@ -123,6 +131,7 @@ var (
 	PrepareForDeployment                 = (*ClusterSummaryReconciler).prepareForDeployment
 	GetDependentClusterSummaryKeys       = getDependentClusterSummaryKeys
 	RetriggerClusterSummaries            = (*ClusterSummaryReconciler).retriggerClusterSummaries
+	OnDeployerCompletion                 = (*ClusterSummaryReconciler).onDeployerCompletion
 	GetPrerequisiteClusterSummaryKeys    = getPrerequisiteClusterSummaryKeys
 	RequeuePrerequisites                 = (*ClusterSummaryReconciler).requeuePrerequisites
 

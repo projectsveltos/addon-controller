@@ -239,6 +239,13 @@ func (r *ClusterSummaryReconciler) proceedDeployingFeature(ctx context.Context, 
 		options.HandlerOptions[driftDetectionInMgtmCluster] = annotationValueOk
 	}
 	options.HandlerOptions[configurationHash] = currentHash
+	// In push mode the request is the whole deployment: requeue the ClusterSummary as soon as it completes.
+	// In pull mode the request only prepares the configuration for the agent. An immediate reconciliation
+	// would find the agent not done yet, and would consume the request result (reading it deletes it)
+	// before the agent outcome is read: the failure would never be counted. Wait for the agent instead.
+	if !isPullMode {
+		options.OnComplete = r.onDeployerCompletion
+	}
 	logger.V(logs.LogDebug).Info("queueing request to deploy")
 	if err := r.Deployer.Deploy(ctx, clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
 		clusterSummary.Name, string(f.id), clusterSummary.Spec.ClusterType, false,
@@ -609,7 +616,7 @@ func (r *ClusterSummaryReconciler) processUndeployResult(ctx context.Context, cl
 	logger.V(logs.LogDebug).Info("queueing request to un-deploy")
 	if err := r.Deployer.Deploy(ctx, clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
 		clusterSummary.Name, string(f.id), clusterSummary.Spec.ClusterType, true, genericUndeploy, programDuration,
-		deployer.Options{}); err != nil {
+		deployer.Options{OnComplete: r.onDeployerCompletion}); err != nil {
 		r.updateFeatureStatus(clusterSummaryScope, f.id, status, nil, err, logger)
 		return err
 	}

@@ -50,7 +50,7 @@ var _ = Describe("Helm patches changed during a deployment", func() {
 		helmTimeout    = 10 * time.Minute
 	)
 
-	It("Deploys the new patch to the chart installed after the change", Label("FV"), func() {
+	It("Deploys the new patch to the chart installed after the change", Label("NEW-FV"), func() {
 		configMap := &corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{
 				Namespace: "default",

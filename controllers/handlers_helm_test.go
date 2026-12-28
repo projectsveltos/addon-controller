@@ -1687,6 +1687,44 @@ var _ = Describe("HandlersHelm", func() {
 			Equal(chartDeployed[0].ChartVersion))
 	})
 
+	It("requeueWaitingClusterSummaries makes the ClusterSummaries waiting for a released helm release deploy again", func() {
+		hash := []byte(randomString())
+		failureMessage := "cannot manage chart nginx/nginx-latest"
+
+		// A ClusterSummary which lost the conflict on a helm chart: non retriable, it is not reconciled again
+		// unless it is told to
+		waiting := clusterSummary.DeepCopy()
+		waiting.Name = randomString()
+		waiting.Status.FeatureSummaries = []configv1beta1.FeatureSummary{
+			{
+				FeatureID:           libsveltosv1beta1.FeatureHelm,
+				Status:              libsveltosv1beta1.FeatureStatusFailedNonRetriable,
+				Hash:                hash,
+				FailureMessage:      &failureMessage,
+				ConsecutiveFailures: 1,
+			},
+		}
+
+		initObjects := []client.Object{clusterSummary, clusterProfile, waiting}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(initObjects...).WithObjects(initObjects...).Build()
+
+		// No-op when nobody is waiting
+		controllers.RequeueWaitingClusterSummaries(context.TODO(), c, clusterSummary, nil,
+			textlogger.NewLogger(textlogger.NewConfig()))
+
+		// A ClusterSummary which does not exist anymore is skipped, the others are still requeued
+		controllers.RequeueWaitingClusterSummaries(context.TODO(), c, clusterSummary,
+			[]string{randomString(), waiting.Name}, textlogger.NewLogger(textlogger.NewConfig()))
+
+		currentWaiting := &configv1beta1.ClusterSummary{}
+		Expect(c.Get(context.TODO(), types.NamespacedName{Namespace: waiting.Namespace, Name: waiting.Name},
+			currentWaiting)).To(Succeed())
+		Expect(len(currentWaiting.Status.FeatureSummaries)).To(Equal(1))
+		Expect(currentWaiting.Status.FeatureSummaries[0].FeatureID).To(Equal(libsveltosv1beta1.FeatureHelm))
+		Expect(currentWaiting.Status.FeatureSummaries[0].Status).To(Equal(libsveltosv1beta1.FeatureStatusProvisioning))
+		Expect(currentWaiting.Status.FeatureSummaries[0].Hash).To(BeEmpty())
+	})
+
 	It("updateChartsInClusterConfiguration stores the live release ChartVersion, not the spec version", func() {
 		// chartDeployed is built from currentRelease.ChartVersion (the actually-deployed version),
 		// not from the spec. This test verifies that what lands in ClusterConfiguration reflects

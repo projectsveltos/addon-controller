@@ -566,9 +566,13 @@ func (r *ClusterSummaryReconciler) cleanupBeforeFinalizerRemoval(ctx context.Con
 func (r *ClusterSummaryReconciler) postFinalizerCleanup(ctx context.Context,
 	clusterSummaryScope *scope.ClusterSummaryScope, logger logr.Logger) error {
 
-	if err := r.deleteChartMap(ctx, clusterSummaryScope, logger); err != nil {
+	waiting, err := r.deleteChartMap(ctx, clusterSummaryScope, logger)
+	if err != nil {
 		return err
 	}
+	// Normally nothing is left to tell at this point: registrations are cleaned when the helm charts are
+	// uninstalled. It matters if this ClusterSummary is removed without having been able to do that.
+	requeueWaitingClusterSummaries(ctx, r.Client, clusterSummaryScope.ClusterSummary, waiting, logger)
 
 	r.cleanMaps(clusterSummaryScope)
 
@@ -1243,18 +1247,17 @@ func (r *ClusterSummaryReconciler) updateChartMap(ctx context.Context, clusterSu
 
 // deleteChartMap removes any registration with chartManager.
 // Call it only when ClusterSummary is ready to be deleted (finalizer is removed)
+// It returns the ClusterSummaries which were waiting to manage a helm release this ClusterSummary was managing.
 func (r *ClusterSummaryReconciler) deleteChartMap(ctx context.Context, clusterSummaryScope *scope.ClusterSummaryScope,
-	logger logr.Logger) error {
+	logger logr.Logger) ([]string, error) {
 
 	chartManager, err := chartmanager.GetChartManagerInstance(ctx, r.Client)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	logger.V(logs.LogDebug).Info("remove clustersummary with helm chart manager")
-	chartManager.RemoveAllRegistrations(clusterSummaryScope.ClusterSummary)
-
-	return nil
+	return chartManager.RemoveAllRegistrations(clusterSummaryScope.ClusterSummary), nil
 }
 
 func (r *ClusterSummaryReconciler) cleanMaps(clusterSummaryScope *scope.ClusterSummaryScope) {
@@ -1941,7 +1944,9 @@ func isClusterAShardMatch(ctx context.Context, c client.Client, shardKey string,
 func (r *ClusterSummaryReconciler) refreshInternalState(ctx context.Context,
 	clusterSummaryScope *scope.ClusterSummaryScope, logger logr.Logger) error {
 
-	if err := r.deleteChartMap(ctx, clusterSummaryScope, logger); err != nil {
+	// ClusterSummary still exists and its helm releases are still deployed (a shard change for instance):
+	// the ClusterSummaries waiting for them stay waiting.
+	if _, err := r.deleteChartMap(ctx, clusterSummaryScope, logger); err != nil {
 		return err
 	}
 

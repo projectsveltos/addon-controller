@@ -596,6 +596,116 @@ var _ = Describe("Hash methods", func() {
 		Expect(reflect.DeepEqual(continuousBeforeHash, continuousAfterHash)).To(BeTrue())
 	})
 
+	It("ResourcesHash follows the per-cluster drift-detection override ConfigMap, "+
+		"only in ContinuousWithDriftDetection mode", func() {
+		namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: randomString()}}
+		Expect(testEnv.Create(context.TODO(), namespace)).To(Succeed())
+		Expect(waitForObject(context.TODO(), testEnv, namespace)).To(Succeed())
+
+		cluster := &libsveltosv1beta1.SveltosCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: randomString(), Namespace: namespace.Name},
+		}
+		Expect(testEnv.Create(context.TODO(), cluster)).To(Succeed())
+		Expect(waitForObject(context.TODO(), testEnv, cluster)).To(Succeed())
+
+		const patchKey = "patch"
+		overrideConfigMap := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: randomString(), Namespace: namespace.Name},
+			Data:       map[string]string{patchKey: "memory: 600Mi"},
+		}
+		Expect(testEnv.Create(context.TODO(), overrideConfigMap)).To(Succeed())
+		Expect(waitForObject(context.TODO(), testEnv, overrideConfigMap)).To(Succeed())
+
+		newClusterSummary := func(syncMode configv1beta1.SyncMode) *configv1beta1.ClusterSummary {
+			cs := &configv1beta1.ClusterSummary{
+				ObjectMeta: metav1.ObjectMeta{Name: randomString(), Namespace: namespace.Name},
+				Spec: configv1beta1.ClusterSummarySpec{
+					ClusterNamespace:   cluster.Namespace,
+					ClusterName:        cluster.Name,
+					ClusterType:        libsveltosv1beta1.ClusterTypeSveltos,
+					ClusterProfileSpec: configv1beta1.Spec{SyncMode: syncMode},
+				},
+			}
+			Expect(testEnv.Create(context.TODO(), cs)).To(Succeed())
+			Expect(waitForObject(context.TODO(), testEnv, cs)).To(Succeed())
+			return cs
+		}
+
+		hash := func(cs *configv1beta1.ClusterSummary) string {
+			h, err := controllers.ResourcesHash(context.TODO(), testEnv, cs,
+				textlogger.NewLogger(textlogger.NewConfig()))
+			Expect(err).To(BeNil())
+			return string(h)
+		}
+
+		// testEnv's cache must serve the updated Cluster (annotation) and ConfigMap (data) before hashing
+		setAnnotation := func(value string) {
+			current := &libsveltosv1beta1.SveltosCluster{}
+			Expect(testEnv.Get(context.TODO(), client.ObjectKeyFromObject(cluster), current)).To(Succeed())
+			if value == "" {
+				delete(current.Annotations, controllers.DriftDetectionOverrideAnnotation)
+			} else {
+				current.Annotations = map[string]string{controllers.DriftDetectionOverrideAnnotation: value}
+			}
+			Expect(testEnv.Update(context.TODO(), current)).To(Succeed())
+			Eventually(func() bool {
+				c := &libsveltosv1beta1.SveltosCluster{}
+				if err := testEnv.Get(context.TODO(), client.ObjectKeyFromObject(cluster), c); err != nil {
+					return false
+				}
+				return c.Annotations[controllers.DriftDetectionOverrideAnnotation] == value
+			}, timeout, pollingInterval).Should(BeTrue())
+		}
+		setConfigMapData := func(value string) {
+			current := &corev1.ConfigMap{}
+			Expect(testEnv.Get(context.TODO(), client.ObjectKeyFromObject(overrideConfigMap), current)).To(Succeed())
+			current.Data = map[string]string{patchKey: value}
+			Expect(testEnv.Update(context.TODO(), current)).To(Succeed())
+			Eventually(func() bool {
+				c := &corev1.ConfigMap{}
+				if err := testEnv.Get(context.TODO(), client.ObjectKeyFromObject(overrideConfigMap), c); err != nil {
+					return false
+				}
+				return c.Data[patchKey] == value
+			}, timeout, pollingInterval).Should(BeTrue())
+		}
+
+		driftClusterSummary := newClusterSummary(configv1beta1.SyncModeContinuousWithDriftDetection)
+		continuousClusterSummary := newClusterSummary(configv1beta1.SyncModeContinuous)
+		withoutOverride := hash(driftClusterSummary)
+		continuousWithoutOverride := hash(continuousClusterSummary)
+
+		// The annotation makes the ConfigMap content part of the hash
+		setAnnotation(overrideConfigMap.Name)
+		withOverride := hash(driftClusterSummary)
+		Expect(withOverride).ToNot(Equal(withoutOverride))
+		Expect(hash(driftClusterSummary)).To(Equal(withOverride))
+
+		// A change to the ConfigMap data alone changes the hash
+		setConfigMapData("memory: 900Mi")
+		updated := hash(driftClusterSummary)
+		Expect(updated).ToNot(Equal(withOverride))
+
+		// Reverting the data converges back
+		setConfigMapData("memory: 600Mi")
+		Expect(hash(driftClusterSummary)).To(Equal(withOverride))
+
+		// Removing the annotation falls back to the global configuration
+		setAnnotation("")
+		Expect(hash(driftClusterSummary)).To(Equal(withoutOverride))
+
+		// Nothing reads the override outside ContinuousWithDriftDetection
+		setAnnotation(overrideConfigMap.Name)
+		Expect(hash(continuousClusterSummary)).To(Equal(continuousWithoutOverride))
+
+		// An override pointing to a ConfigMap that does not exist fails, the same way deploying
+		// drift-detection-manager does
+		setAnnotation(randomString())
+		_, err := controllers.ResourcesHash(context.TODO(), testEnv, driftClusterSummary,
+			textlogger.NewLogger(textlogger.NewConfig()))
+		Expect(err).ToNot(BeNil())
+	})
+
 	It("resourcesHash changes when the redeploy annotation changes", func() {
 		clusterSummary := &configv1beta1.ClusterSummary{
 			ObjectMeta: metav1.ObjectMeta{

@@ -657,6 +657,8 @@ func getClusterSummaryReconciler(ctx context.Context, mgr manager.Manager) *cont
 		ConflictRetryTime:    conflictRetryTime,
 		HealthErrorRetryTime: healthErrorRetryTime,
 		Logger:               ctrl.Log.WithName("clustersummaryreconciler"),
+
+		OverrideConfigMapClusters: make(map[corev1.ObjectReference]*libsveltosset.Set),
 	}
 }
 

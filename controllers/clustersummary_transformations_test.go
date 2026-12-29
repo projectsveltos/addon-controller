@@ -251,3 +251,164 @@ var _ = Describe("ClusterSummaryTransformations map functions", func() {
 		Expect(requests).To(BeEmpty())
 	})
 })
+
+var _ = Describe("ClusterSummary requeue for per-cluster drift-detection override ConfigMap", func() {
+	var namespace string
+	var reconciler *controllers.ClusterSummaryReconciler
+
+	BeforeEach(func() {
+		namespace = randomString()
+		reconciler = &controllers.ClusterSummaryReconciler{
+			Scheme:       scheme,
+			Logger:       textlogger.NewLogger(textlogger.NewConfig()),
+			PolicyMux:    sync.Mutex{},
+			ClusterMap:   make(map[corev1.ObjectReference]*libsveltosset.Set),
+			ReferenceMap: make(map[corev1.ObjectReference]*libsveltosset.Set),
+		}
+	})
+
+	newCluster := func(overrideRef string) *libsveltosv1beta1.SveltosCluster {
+		cluster := &libsveltosv1beta1.SveltosCluster{
+			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: randomString()},
+		}
+		if overrideRef != "" {
+			cluster.Annotations = map[string]string{controllers.DriftDetectionOverrideAnnotation: overrideRef}
+		}
+		return cluster
+	}
+
+	// addClusterSummary records a ClusterSummary for the cluster, the way updatePolicyMap does
+	addClusterSummary := func(cluster *libsveltosv1beta1.SveltosCluster) reconcile.Request {
+		clusterKey := corev1.ObjectReference{
+			APIVersion: libsveltosv1beta1.GroupVersion.String(), Kind: libsveltosv1beta1.SveltosClusterKind,
+			Namespace: cluster.Namespace, Name: cluster.Name,
+		}
+		set := reconciler.ClusterMap[clusterKey]
+		if set == nil {
+			set = &libsveltosset.Set{}
+			reconciler.ClusterMap[clusterKey] = set
+		}
+		name := randomString()
+		set.Insert(&corev1.ObjectReference{APIVersion: configv1beta1.GroupVersion.String(),
+			Kind: configv1beta1.ClusterSummaryKind, Namespace: cluster.Namespace, Name: name})
+		return reconcile.Request{NamespacedName: types.NamespacedName{Namespace: cluster.Namespace, Name: name}}
+	}
+
+	configMapFor := func(ns, name string) *corev1.ConfigMap {
+		return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}}
+	}
+
+	It("requeues only the ClusterSummaries of the clusters referencing the changed ConfigMap", func() {
+		overrideA := randomString()
+		overrideB := randomString()
+		clusterA := newCluster(overrideA)
+		clusterB := newCluster(overrideB)
+		clusterC := newCluster("")
+		requestA0 := addClusterSummary(clusterA)
+		requestA1 := addClusterSummary(clusterA)
+		requestB := addClusterSummary(clusterB)
+		addClusterSummary(clusterC)
+
+		// The cluster events register which ConfigMap each cluster references
+		controllers.RequeueClusterSummaryForSveltosCluster(reconciler, context.TODO(), clusterA)
+		controllers.RequeueClusterSummaryForSveltosCluster(reconciler, context.TODO(), clusterB)
+		controllers.RequeueClusterSummaryForSveltosCluster(reconciler, context.TODO(), clusterC)
+
+		requests := controllers.RequeueClusterSummaryForReference(reconciler, context.TODO(),
+			configMapFor(namespace, overrideA))
+		Expect(requests).To(ConsistOf(requestA0, requestA1))
+
+		requests = controllers.RequeueClusterSummaryForReference(reconciler, context.TODO(),
+			configMapFor(namespace, overrideB))
+		Expect(requests).To(ConsistOf(requestB))
+
+		// Neither an unrelated ConfigMap nor the same name in another namespace match
+		Expect(controllers.RequeueClusterSummaryForReference(reconciler, context.TODO(),
+			configMapFor(namespace, randomString()))).To(BeEmpty())
+		Expect(controllers.RequeueClusterSummaryForReference(reconciler, context.TODO(),
+			configMapFor(randomString(), overrideA))).To(BeEmpty())
+	})
+
+	It("requeues the ClusterSummaries of all clusters sharing the ConfigMap", func() {
+		override := randomString()
+		clusterA := newCluster(override)
+		clusterB := newCluster(override)
+		requestA := addClusterSummary(clusterA)
+		requestB := addClusterSummary(clusterB)
+
+		controllers.RequeueClusterSummaryForSveltosCluster(reconciler, context.TODO(), clusterA)
+		controllers.RequeueClusterSummaryForSveltosCluster(reconciler, context.TODO(), clusterB)
+
+		requests := controllers.RequeueClusterSummaryForReference(reconciler, context.TODO(),
+			configMapFor(namespace, override))
+		Expect(requests).To(ConsistOf(requestA, requestB))
+	})
+
+	It("follows the annotation when it points to another ConfigMap or is removed", func() {
+		oldOverride := randomString()
+		newOverride := randomString()
+		cluster := newCluster(oldOverride)
+		request := addClusterSummary(cluster)
+
+		controllers.RequeueClusterSummaryForSveltosCluster(reconciler, context.TODO(), cluster)
+		Expect(controllers.RequeueClusterSummaryForReference(reconciler, context.TODO(),
+			configMapFor(namespace, oldOverride))).To(ConsistOf(request))
+
+		cluster.Annotations[controllers.DriftDetectionOverrideAnnotation] = newOverride
+		controllers.RequeueClusterSummaryForSveltosCluster(reconciler, context.TODO(), cluster)
+		Expect(controllers.RequeueClusterSummaryForReference(reconciler, context.TODO(),
+			configMapFor(namespace, oldOverride))).To(BeEmpty())
+		Expect(controllers.RequeueClusterSummaryForReference(reconciler, context.TODO(),
+			configMapFor(namespace, newOverride))).To(ConsistOf(request))
+
+		delete(cluster.Annotations, controllers.DriftDetectionOverrideAnnotation)
+		controllers.RequeueClusterSummaryForSveltosCluster(reconciler, context.TODO(), cluster)
+		Expect(controllers.RequeueClusterSummaryForReference(reconciler, context.TODO(),
+			configMapFor(namespace, newOverride))).To(BeEmpty())
+		Expect(reconciler.OverrideConfigMapClusters).To(BeEmpty())
+	})
+
+	It("forgets a cluster that is being deleted", func() {
+		override := randomString()
+		cluster := newCluster(override)
+		addClusterSummary(cluster)
+
+		controllers.RequeueClusterSummaryForSveltosCluster(reconciler, context.TODO(), cluster)
+		Expect(reconciler.OverrideConfigMapClusters).ToNot(BeEmpty())
+
+		now := metav1.Now()
+		cluster.DeletionTimestamp = &now
+		controllers.RequeueClusterSummaryForSveltosCluster(reconciler, context.TODO(), cluster)
+		Expect(reconciler.OverrideConfigMapClusters).To(BeEmpty())
+	})
+
+	It("resolves the ConfigMap namespace: cluster namespace when missing, explicit namespace otherwise", func() {
+		otherNamespace := randomString()
+		name := randomString()
+
+		bareName := newCluster(name)
+		explicit := newCluster(otherNamespace + "/" + name)
+		emptyNamespace := newCluster("/" + name)
+		requestBare := addClusterSummary(bareName)
+		requestExplicit := addClusterSummary(explicit)
+		requestEmpty := addClusterSummary(emptyNamespace)
+
+		for _, cluster := range []*libsveltosv1beta1.SveltosCluster{bareName, explicit, emptyNamespace} {
+			controllers.RequeueClusterSummaryForSveltosCluster(reconciler, context.TODO(), cluster)
+		}
+
+		Expect(controllers.RequeueClusterSummaryForReference(reconciler, context.TODO(),
+			configMapFor(namespace, name))).To(ConsistOf(requestBare, requestEmpty))
+		Expect(controllers.RequeueClusterSummaryForReference(reconciler, context.TODO(),
+			configMapFor(otherNamespace, name))).To(ConsistOf(requestExplicit))
+	})
+
+	It("ignores an invalid annotation value", func() {
+		cluster := newCluster("a/b/c")
+		request := addClusterSummary(cluster)
+
+		Expect(controllers.RequeueClusterSummaryForSveltosCluster(reconciler, context.TODO(), cluster)).
+			To(ConsistOf(request))
+		Expect(reconciler.OverrideConfigMapClusters).To(BeEmpty())
+	})
+})

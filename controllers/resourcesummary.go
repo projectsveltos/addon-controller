@@ -974,6 +974,38 @@ func getDriftDetectionManagerPatchesNew(ctx context.Context, c client.Client,
 	return getPatchesFromConfigMap(configMap, logger)
 }
 
+// getDriftDetectionOverrideConfigMap returns the ConfigMap the cluster references with
+// driftDetectionOverrideAnnotation. It returns nil, with no error, when the annotation is missing or empty.
+// The annotation value is either <namespace>/<name> or just <name>: when the namespace is missing or empty,
+// the cluster's namespace is used.
+func getDriftDetectionOverrideConfigMap(cluster client.Object) (*types.NamespacedName, error) {
+	annotations := cluster.GetAnnotations()
+	if annotations == nil {
+		return nil, nil // No annotation, no override
+	}
+
+	configMapRef, ok := annotations[driftDetectionOverrideAnnotation]
+	if !ok || configMapRef == "" {
+		return nil, nil // Annotation present but empty, or not present
+	}
+
+	parts := strings.Split(configMapRef, "/")
+	const two = 2
+	switch len(parts) {
+	case 1:
+		return &types.NamespacedName{Namespace: cluster.GetNamespace(), Name: parts[0]}, nil
+	case two:
+		namespace := parts[0]
+		if namespace == "" {
+			namespace = cluster.GetNamespace()
+		}
+		return &types.NamespacedName{Namespace: namespace, Name: parts[1]}, nil
+	default:
+		return nil, fmt.Errorf("invalid configMap reference format: %s. Expected <namespace>/<name> or just <name>",
+			configMapRef)
+	}
+}
+
 func getPerClusterDriftDetectionManagerPatches(ctx context.Context, c client.Client,
 	clusterNamespace, clusterName string, clusterType libsveltosv1beta1.ClusterType,
 	logger logr.Logger) ([]libsveltosv1beta1.Patch, error) {
@@ -987,48 +1019,66 @@ func getPerClusterDriftDetectionManagerPatches(ctx context.Context, c client.Cli
 		return nil, err
 	}
 
-	// get annotation
-	annotations := cluster.GetAnnotations()
-	if annotations == nil {
-		return nil, nil // No annotation, no override
+	configMap, err := getDriftDetectionOverrideConfigMap(cluster)
+	if err != nil {
+		logger.Error(err, "invalid configMap reference format in annotation",
+			"annotation", driftDetectionOverrideAnnotation)
+		return nil, err
+	}
+	if configMap == nil {
+		return nil, nil
 	}
 
-	configMapRef, ok := annotations[driftDetectionOverrideAnnotation]
-	if !ok || configMapRef == "" {
-		return nil, nil // Annotation present but empty, or not present
-	}
-
-	var configMapNamespace, configMapName string
-	// get configMap namespace, name from annotation
-	parts := strings.Split(configMapRef, "/")
-	const two = 2
-	// If only one part is present, assume it is the ConfigMap name and use the cluster's namespace.
-	if len(parts) == 1 {
-		configMapNamespace = clusterNamespace
-		configMapName = parts[0]
-	} else if len(parts) == two {
-		configMapNamespace = parts[0]
-		configMapName = parts[1]
-
-		// If the namespace part is empty (e.g., "/my-config"), use the cluster's namespace.
-		if configMapNamespace == "" {
-			configMapNamespace = clusterNamespace
-		}
-	} else {
-		logger.Error(nil, "invalid configMap reference format in annotation",
-			"annotation", driftDetectionOverrideAnnotation, "value", configMapRef)
-		return nil, fmt.Errorf("invalid configMap reference format: %s. Expected <namespace>/<name> or just <name>",
-			configMapRef)
-	}
-
-	patches, err := getDriftDetectionManagerPatchesNew(ctx, c, configMapNamespace, configMapName, logger)
+	patches, err := getDriftDetectionManagerPatchesNew(ctx, c, configMap.Namespace, configMap.Name, logger)
 	if err != nil {
 		logger.Error(err, "failed to get ConfigMap with drift-detection patches",
-			"configMapNamespace", configMapNamespace, "configMapName", configMapName)
+			"configMapNamespace", configMap.Namespace, "configMapName", configMap.Name)
 		return nil, err
 	}
 
 	return patches, nil
+}
+
+// getPerClusterDriftDetectionOverrideHash returns a hash of the Data section of the ConfigMap the cluster
+// references with driftDetectionOverrideAnnotation, or an empty string when no per-cluster override applies:
+// the annotation is not set, the cluster is not found, or drift-detection-manager serves a group of clusters
+// (the annotation is ignored then, see getDriftDetectionManagerPatches).
+// An error is returned when the annotation is invalid or the ConfigMap cannot be read, the same way
+// deploying drift-detection-manager fails.
+func getPerClusterDriftDetectionOverrideHash(ctx context.Context, c client.Client,
+	clusterNamespace, clusterName string, clusterType libsveltosv1beta1.ClusterType,
+	logger logr.Logger) (string, error) {
+
+	cluster, err := clusterproxy.GetCluster(ctx, c, clusterNamespace, clusterName, clusterType)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", nil
+		}
+		return "", err
+	}
+
+	ref, err := getDriftDetectionOverrideConfigMap(cluster)
+	if err != nil || ref == nil {
+		return "", err
+	}
+
+	if getAgentInMgmtCluster() && isDriftDetectionGroupingEnabled() {
+		isPullMode, err := clusterproxy.IsClusterInPullMode(ctx, c, clusterNamespace, clusterName,
+			clusterType, logger)
+		if err != nil {
+			return "", err
+		}
+		if !isPullMode {
+			return "", nil
+		}
+	}
+
+	configMap := &corev1.ConfigMap{}
+	if err := c.Get(ctx, *ref, configMap); err != nil {
+		return "", err
+	}
+
+	return getDataSectionHash(configMap.Data), nil
 }
 
 func getGlobalDriftDetectionManagerPatches(ctx context.Context, c client.Client,

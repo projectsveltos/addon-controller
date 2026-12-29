@@ -831,7 +831,7 @@ func verifyDriftDetectionManagerDeployment(workloadClient client.Client) {
 		Eventually(func() error {
 			depl := &appsv1.Deployment{}
 			if err := workloadClient.Get(context.TODO(),
-				types.NamespacedName{Namespace: sveltosNamespace, Name: "drift-detection-manager"}, depl); err != nil {
+				types.NamespacedName{Namespace: sveltosNamespace, Name: driftDetectionManagerName}, depl); err != nil {
 				return err
 			}
 			if *depl.Spec.Replicas != depl.Status.ReadyReplicas {

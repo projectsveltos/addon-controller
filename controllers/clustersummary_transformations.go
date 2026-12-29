@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -34,6 +35,7 @@ import (
 	"github.com/projectsveltos/libsveltos/lib/clustercache"
 	"github.com/projectsveltos/libsveltos/lib/clusterproxy"
 	logs "github.com/projectsveltos/libsveltos/lib/logsettings"
+	libsveltosset "github.com/projectsveltos/libsveltos/lib/set"
 )
 
 func (r *ClusterSummaryReconciler) requeueClusterSummaryForFluxGitRepository(
@@ -169,20 +171,99 @@ func (r *ClusterSummaryReconciler) requeueClusterSummaryForReference(
 
 	logger = logger.WithValues("key", fmt.Sprintf("%s", key))
 
-	requests := make([]ctrl.Request, r.getReferenceMapForEntry(&key).Len())
-
 	consumers := r.getReferenceMapForEntry(&key).Items()
+	requests := make([]ctrl.Request, 0, len(consumers))
 	for i := range consumers {
 		logger.V(logs.LogDebug).Info(fmt.Sprintf("requeue consumer: %s", consumers[i]))
-		requests[i] = ctrl.Request{
+		requests = append(requests, ctrl.Request{
 			NamespacedName: client.ObjectKey{
 				Name:      consumers[i].Name,
 				Namespace: consumers[i].Namespace,
 			},
+		})
+	}
+
+	// If the ConfigMap overrides the drift-detection-manager configuration of some clusters,
+	// all ClusterSummaries of those clusters need to be reconciled
+	return append(requests, r.getClusterSummariesForOverrideConfigMap(&key, logger)...)
+}
+
+// getClusterSummariesForOverrideConfigMap returns a request for each ClusterSummary of the clusters
+// using configMap as their drift-detection-manager override (driftDetectionOverrideAnnotation).
+// PolicyMux must be held by the caller.
+func (r *ClusterSummaryReconciler) getClusterSummariesForOverrideConfigMap(configMap *corev1.ObjectReference,
+	logger logr.Logger) []reconcile.Request {
+
+	clusters := r.OverrideConfigMapClusters[*configMap]
+	if clusters == nil {
+		return nil
+	}
+
+	requests := make([]reconcile.Request, 0)
+	clusterItems := clusters.Items()
+	for i := range clusterItems {
+		clusterSummaries := r.ClusterMap[clusterItems[i]]
+		if clusterSummaries == nil {
+			continue
+		}
+		consumers := clusterSummaries.Items()
+		for j := range consumers {
+			logger.V(logs.LogDebug).Info(fmt.Sprintf("requeue consumer of override ConfigMap: %s", consumers[j]))
+			requests = append(requests, reconcile.Request{
+				NamespacedName: client.ObjectKey{
+					Name:      consumers[j].Name,
+					Namespace: consumers[j].Namespace,
+				},
+			})
 		}
 	}
 
 	return requests
+}
+
+// updateOverrideConfigMapClusters records which per-cluster drift-detection override ConfigMap
+// (driftDetectionOverrideAnnotation) the cluster references. Any previous entry for the cluster is removed first,
+// so a changed or removed annotation, or a cluster being deleted, never leaves a stale entry behind.
+// PolicyMux must be held by the caller.
+func (r *ClusterSummaryReconciler) updateOverrideConfigMapClusters(clusterInfo *corev1.ObjectReference,
+	cluster client.Object, logger logr.Logger) {
+
+	for k, clusters := range r.OverrideConfigMapClusters {
+		clusters.Erase(clusterInfo)
+		if clusters.Len() == 0 {
+			delete(r.OverrideConfigMapClusters, k)
+		}
+	}
+
+	if !cluster.GetDeletionTimestamp().IsZero() {
+		return
+	}
+
+	configMap, err := getDriftDetectionOverrideConfigMap(cluster)
+	if err != nil {
+		logger.V(logs.LogInfo).Info(fmt.Sprintf("ignoring %s: %v", driftDetectionOverrideAnnotation, err))
+		return
+	}
+	if configMap == nil {
+		return
+	}
+
+	if r.OverrideConfigMapClusters == nil {
+		r.OverrideConfigMapClusters = make(map[corev1.ObjectReference]*libsveltosset.Set)
+	}
+
+	key := corev1.ObjectReference{
+		APIVersion: corev1.SchemeGroupVersion.String(),
+		Kind:       string(libsveltosv1beta1.ConfigMapReferencedResourceKind),
+		Namespace:  configMap.Namespace,
+		Name:       configMap.Name,
+	}
+	clusters := r.OverrideConfigMapClusters[key]
+	if clusters == nil {
+		clusters = &libsveltosset.Set{}
+		r.OverrideConfigMapClusters[key] = clusters
+	}
+	clusters.Insert(clusterInfo)
 }
 
 // requeueClusterSummaryForCluster is a handler.ToRequestsFunc to be used to enqueue requests for reconciliation
@@ -227,6 +308,8 @@ func (r *ClusterSummaryReconciler) requeueClusterSummaryForACluster(
 
 	r.PolicyMux.Lock()
 	defer r.PolicyMux.Unlock()
+
+	r.updateOverrideConfigMapClusters(clusterInfo, cluster, logger)
 
 	// Get all ClusterSummaries for this cluster and reconcile those
 	requests := make([]ctrl.Request, r.getClusterMapForEntry(clusterInfo).Len())

@@ -2062,6 +2062,17 @@ func getClusterProfileSpecHash(ctx context.Context, clusterSummary *configv1beta
 			return "", err
 		}
 		config += strings.Join(watchNamespaces, ",")
+
+		// The per-cluster ConfigMap (driftDetectionOverrideAnnotation) overrides the drift-detection-manager
+		// configuration of this cluster. A change to its Data must redeploy drift-detection-manager, the
+		// same way a change to the global ConfigMap does (hashed below).
+		overrideHash, err := getPerClusterDriftDetectionOverrideHash(ctx, getManagementClusterClient(),
+			clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
+			clusterSummary.Spec.ClusterType, logger)
+		if err != nil {
+			return "", err
+		}
+		config += overrideHash
 	}
 
 	mgmtResourceHash, err := getTemplateResourceRefHash(ctx, clusterSummary)

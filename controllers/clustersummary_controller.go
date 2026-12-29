@@ -133,6 +133,9 @@ type ClusterSummaryReconciler struct {
 	PolicyMux            sync.Mutex                                    // use a Mutex to update Map as MaxConcurrentReconciles is higher than one
 	ReferenceMap         map[corev1.ObjectReference]*libsveltosset.Set // key: Referenced object; value: set of all ClusterSummaries referencing the resource
 	ClusterMap           map[corev1.ObjectReference]*libsveltosset.Set // key: Sveltos/Cluster; value: set of all ClusterSummaries for that Cluster
+	// key: per-cluster drift-detection override ConfigMap (driftDetectionOverrideAnnotation);
+	// value: set of all Sveltos/Clusters referencing it. The ClusterSummaries of those clusters are found via ClusterMap
+	OverrideConfigMapClusters map[corev1.ObjectReference]*libsveltosset.Set
 
 	ConflictRetryTime    time.Duration
 	HealthErrorRetryTime time.Duration

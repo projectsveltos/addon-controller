@@ -316,7 +316,8 @@ var (
 )
 
 const (
-	AgentWatchNamespacesAnnotation = agentWatchNamespacesAnnotation
+	AgentWatchNamespacesAnnotation   = agentWatchNamespacesAnnotation
+	DriftDetectionOverrideAnnotation = driftDetectionOverrideAnnotation
 )
 
 var (

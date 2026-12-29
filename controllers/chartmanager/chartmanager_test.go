@@ -291,6 +291,82 @@ var _ = Describe("Chart manager", func() {
 		Expect(csName).To(Equal(tmpClusterSummary.Name))
 	})
 
+	It("RemoveAllRegistrations returns, once, the ClusterSummaries waiting for the releases the manager is removed from",
+		func() {
+			manager, err := chartmanager.GetChartManagerInstance(context.TODO(), c)
+			Expect(err).To(BeNil())
+
+			// clusterSummary is the first one registered, so it manages both releases
+			manager.RegisterClusterSummaryForCharts(clusterSummary)
+
+			waiting1 := clusterSummary.DeepCopy()
+			waiting1.Name = clusterSummary.Name + randomString()
+			manager.RegisterClusterSummaryForCharts(waiting1)
+			defer removeSubscriptions(c, waiting1)
+
+			waiting2 := clusterSummary.DeepCopy()
+			waiting2.Name = clusterSummary.Name + randomString()
+			manager.RegisterClusterSummaryForCharts(waiting2)
+			defer removeSubscriptions(c, waiting2)
+
+			// Both ClusterSummaries wait for both releases: each must be reported once
+			waiting := manager.RemoveAllRegistrations(clusterSummary)
+			Expect(waiting).To(ConsistOf(waiting1.Name, waiting2.Name))
+
+			Expect(manager.GetRegisteredClusterSummaries(clusterSummary.Spec.ClusterNamespace,
+				clusterSummary.Spec.ClusterName, clusterSummary.Spec.ClusterType)).
+				To(ConsistOf(waiting1.Name, waiting2.Name))
+		})
+
+	It("RemoveAllRegistrations returns nothing when the ClusterSummary is not the manager of any release", func() {
+		manager, err := chartmanager.GetChartManagerInstance(context.TODO(), c)
+		Expect(err).To(BeNil())
+
+		manager.RegisterClusterSummaryForCharts(clusterSummary)
+
+		loser := clusterSummary.DeepCopy()
+		loser.Name = clusterSummary.Name + randomString()
+		manager.RegisterClusterSummaryForCharts(loser)
+
+		// Nobody waits for a ClusterSummary which is not managing the releases
+		Expect(manager.RemoveAllRegistrations(loser)).To(BeEmpty())
+		for i := range clusterSummary.Spec.ClusterProfileSpec.HelmCharts {
+			Expect(manager.CanManageChart(clusterSummary, &clusterSummary.Spec.ClusterProfileSpec.HelmCharts[i])).To(BeTrue())
+		}
+	})
+
+	It("RemoveStaleRegistrations returns only the ClusterSummaries waiting for the releases not referenced anymore", func() {
+		manager, err := chartmanager.GetChartManagerInstance(context.TODO(), c)
+		Expect(err).To(BeNil())
+
+		kyvernoChart := clusterSummary.Spec.ClusterProfileSpec.HelmCharts[0]
+		nginxChart := clusterSummary.Spec.ClusterProfileSpec.HelmCharts[1]
+
+		// clusterSummary manages both releases
+		manager.RegisterClusterSummaryForCharts(clusterSummary)
+
+		waitingForKyverno := clusterSummary.DeepCopy()
+		waitingForKyverno.Name = clusterSummary.Name + randomString()
+		waitingForKyverno.Spec.ClusterProfileSpec.HelmCharts = []configv1beta1.HelmChart{kyvernoChart}
+		manager.RegisterClusterSummaryForCharts(waitingForKyverno)
+		defer removeSubscriptions(c, waitingForKyverno)
+
+		waitingForNginx := clusterSummary.DeepCopy()
+		waitingForNginx.Name = clusterSummary.Name + randomString()
+		waitingForNginx.Spec.ClusterProfileSpec.HelmCharts = []configv1beta1.HelmChart{nginxChart}
+		manager.RegisterClusterSummaryForCharts(waitingForNginx)
+		defer removeSubscriptions(c, waitingForNginx)
+
+		// clusterSummary does not reference the nginx release anymore
+		updated := clusterSummary.DeepCopy()
+		updated.Spec.ClusterProfileSpec.HelmCharts = []configv1beta1.HelmChart{kyvernoChart}
+		Expect(manager.RemoveStaleRegistrations(updated)).To(ConsistOf(waitingForNginx.Name))
+
+		// It keeps managing the kyverno release
+		Expect(manager.CanManageChart(clusterSummary, &kyvernoChart)).To(BeTrue())
+		Expect(manager.CanManageChart(waitingForNginx, &nginxChart)).To(BeTrue())
+	})
+
 	It("getRegisteredClusterSummaries returns currently registered ClusterSummaries filtering by CAPI Cluster",
 		func() {
 			manager, err := chartmanager.GetChartManagerInstance(context.TODO(), c)

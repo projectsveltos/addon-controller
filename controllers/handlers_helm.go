@@ -701,7 +701,8 @@ func undeployHelmChartResources(ctx context.Context, c client.Client, clusterSum
 	// In dry-run mode nothing gets deployed/undeployed. So if this instance used to manage
 	// an helm release and it is now not referencing anymore, do not unsubscribe.
 	if clusterSummary.Spec.ClusterProfileSpec.SyncMode != configv1beta1.SyncModeDryRun {
-		chartManager.RemoveStaleRegistrations(csCopy)
+		waiting := chartManager.RemoveStaleRegistrations(csCopy)
+		requeueWaitingClusterSummaries(ctx, c, clusterSummary, waiting, logger)
 		return nil
 	}
 
@@ -1287,7 +1288,8 @@ func handleCharts(ctx context.Context, clusterSummary *configv1beta1.ClusterSumm
 				return err
 			}
 
-			chartManager.RemoveStaleRegistrations(csCopy)
+			waiting := chartManager.RemoveStaleRegistrations(csCopy)
+			requeueWaitingClusterSummaries(ctx, c, clusterSummary, waiting, logger)
 		}
 
 		err = updateChartsInClusterConfiguration(ctx, c, clusterSummary, chartDeployed, logger)
@@ -5684,6 +5686,28 @@ func requeueAllOtherClusterSummaries(ctx context.Context, c client.Client,
 	}
 
 	return nil
+}
+
+// requeueWaitingClusterSummaries requeues the ClusterSummaries which were waiting to manage a helm release
+// clusterSummary was managing and has just given up (it has been uninstalled, or is not referenced anymore).
+// A conflict on a helm chart is a non retriable error: a ClusterSummary which lost it is reconciled again only
+// when told so. clusterSummary tells the ClusterSummaries registered at the time it decided whether to
+// uninstall. Any ClusterSummary registering after that decision, while the uninstall was still going on, would
+// otherwise be left waiting for a manager which is gone.
+// A failure is only logged: the ClusterSummary being cleaned up cannot be retried.
+func requeueWaitingClusterSummaries(ctx context.Context, c client.Client, clusterSummary *configv1beta1.ClusterSummary,
+	waiting []string, logger logr.Logger) {
+
+	if len(waiting) == 0 {
+		return
+	}
+
+	logger.V(logs.LogDebug).Info(fmt.Sprintf("requeue ClusterSummaries waiting for helm releases released by %s: %v",
+		clusterSummary.Name, waiting))
+	err := requeueAllOtherClusterSummaries(ctx, c, clusterSummary.Spec.ClusterNamespace, waiting, logger)
+	if err != nil {
+		logger.V(logs.LogInfo).Error(err, "failed to requeue ClusterSummaries waiting for released helm releases")
+	}
 }
 
 // evaluateValuesDiff evaluates and returns diff between Helm values

@@ -228,6 +228,7 @@ var (
 	ShouldUpgrade                            = shouldUpgrade
 	NeedsRedeployForDrift                    = needsRedeployForDrift
 	UpdateChartsInClusterConfiguration       = updateChartsInClusterConfiguration
+	RequeueWaitingClusterSummaries           = requeueWaitingClusterSummaries
 	UpdateStatusForReferencedHelmReleases    = updateStatusForReferencedHelmReleases
 	UpdateStatusForNonReferencedHelmReleases = updateStatusForNonReferencedHelmReleases
 	CreateReportForUnmanagedHelmRelease      = createReportForUnmanagedHelmRelease

@@ -261,24 +261,29 @@ func (m *instance) UnregisterClusterSummaryForChart(clusterSummary *configv1beta
 // It considers all the helm releases the provided clusterSummary is currently registered.
 // Any helm release, not referenced anymore by clusterSummary, for which clusterSummary is currently
 // registered is considered stale and removed.
-func (m *instance) RemoveStaleRegistrations(clusterSummary *configv1beta1.ClusterSummary) {
+// It returns the names of the ClusterSummaries which were waiting to manage a release clusterSummary
+// was managing: they must be requeued, nothing else will tell them the release is available.
+func (m *instance) RemoveStaleRegistrations(clusterSummary *configv1beta1.ClusterSummary) []string {
 	// No-op in DryRun mode
 	if clusterSummary.Spec.ClusterProfileSpec.SyncMode == configv1beta1.SyncModeDryRun {
-		return
+		return nil
 	}
 
-	m.cleanRegistrations(clusterSummary, false)
+	return m.cleanRegistrations(clusterSummary, false)
 }
 
 // RemoveAllRegistrations removes all registrations for a clusterSummary.
-func (m *instance) RemoveAllRegistrations(clusterSummary *configv1beta1.ClusterSummary) {
-	m.cleanRegistrations(clusterSummary, true)
+// It returns the names of the ClusterSummaries which were waiting to manage a release clusterSummary
+// was managing: they must be requeued, nothing else will tell them the release is available.
+func (m *instance) RemoveAllRegistrations(clusterSummary *configv1beta1.ClusterSummary) []string {
+	return m.cleanRegistrations(clusterSummary, true)
 }
 
 // cleanRegistrations removes ClusterSummary's registrations.
 // If removeAll is set to true, all registrations are removed. Otherwise only registration for
 // helm releases not referenced anymore are.
-func (m *instance) cleanRegistrations(clusterSummary *configv1beta1.ClusterSummary, removeAll bool) {
+// Returns the ClusterSummaries registered for a removed release clusterSummary was the manager of.
+func (m *instance) cleanRegistrations(clusterSummary *configv1beta1.ClusterSummary, removeAll bool) []string {
 	clusterKey := m.getClusterKey(clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
 		clusterSummary.Spec.ClusterType)
 	clusterSummaryKey := m.getClusterSummaryKey(clusterSummary.Name)
@@ -300,16 +305,46 @@ func (m *instance) cleanRegistrations(clusterSummary *configv1beta1.ClusterSumma
 	m.chartMux.Lock()
 	defer m.chartMux.Unlock()
 
+	waiting := make([]string, 0)
 	for releaseKey := range m.perClusterChartMap[clusterKey] {
 		if _, ok := currentReferencedReleases[releaseKey]; ok {
 			// ClusterSummary is still referencing this helm release.
 			// Nothing to do.
 			continue
 		}
+		// A ClusterSummary which does not manage the release is not waited for by anybody. Otherwise the
+		// ones registered after it are waiting for it to leave: they are not going to be told, unless
+		// the caller does it.
+		if m.isCurrentlyManager(clusterKey, releaseKey, clusterSummaryKey) {
+			waiting = appendMissing(waiting, m.perClusterChartMap[clusterKey][releaseKey], clusterSummaryKey)
+		}
 		// If ClusterSummary was previously registered to manage this release, consider this entry stale
 		// and remove it.
 		m.removeClusterSummaryFromChartRegistration(clusterKey, releaseKey, clusterSummaryKey)
 	}
+
+	return waiting
+}
+
+// appendMissing appends to list the elements of candidates which are neither skip nor already in list
+func appendMissing(list, candidates []string, skip string) []string {
+	for i := range candidates {
+		if candidates[i] == skip {
+			continue
+		}
+		found := false
+		for j := range list {
+			if list[j] == candidates[i] {
+				found = true
+				break
+			}
+		}
+		if !found {
+			list = append(list, candidates[i])
+		}
+	}
+
+	return list
 }
 
 func (m *instance) removeClusterSummaryFromChartRegistration(clusterKey, releaseKey, clusterSummaryKey string) {

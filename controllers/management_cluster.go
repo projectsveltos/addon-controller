@@ -18,6 +18,7 @@ package controllers
 
 import (
 	"context"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -48,6 +49,8 @@ var (
 	agentClustersPerInstance int
 	luaCallStackSize         int
 	luaRegistrySize          int
+
+	clusterAccessReevaluationInterval = defaultClusterAccessReevaluationInterval
 )
 
 func SetManagementClusterAccess(c client.Client, config *rest.Config, dc *discovery.DiscoveryClient) {
@@ -106,8 +109,18 @@ func SetAgentClustersPerInstance(clustersPerInstance int) {
 	agentClustersPerInstance = clustersPerInstance
 }
 
+// SetClusterAccessReevaluationInterval sets how often a (Cluster)Profile/(Cluster)Set with
+// spec.restrictToAccessibleClusters set is re-evaluated: changes of RBAC are not watched.
+func SetClusterAccessReevaluationInterval(interval time.Duration) {
+	clusterAccessReevaluationInterval = interval
+}
+
 func SetSveltosNamespace(namespace string) {
 	sveltosNamespace = namespace
+}
+
+func getClusterAccessReevaluationInterval() time.Duration {
+	return clusterAccessReevaluationInterval
 }
 
 func getManagementClusterConfig() *rest.Config {

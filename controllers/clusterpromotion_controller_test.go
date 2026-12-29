@@ -35,12 +35,14 @@ import (
 )
 
 const (
-	ClusterSelectorField = "ClusterSelector"
+	ClusterSelectorField              = "ClusterSelector"
+	restrictToAccessibleClustersField = "RestrictToAccessibleClusters"
 )
 
 var _ = Describe("ClusterPromotionController", func() {
 	It("ClusterPromotion exposes all ClusterProfile.Spec fields", func() {
-		// With the exception of ClusterSelector,ClusterRefs and SetRefs
+		// With the exception of ClusterSelector,ClusterRefs, SetRefs and RestrictToAccessibleClusters
+		// (all deciding which clusters match, which a ClusterPromotion does per stage)
 		// ClusterPromotion exposes all other fields defined in ClusterProfile.Spec
 
 		// 1. Get the reflect.Type for the source struct
@@ -54,7 +56,7 @@ var _ = Describe("ClusterPromotionController", func() {
 
 			// Those fields are only present in ClusterProfile.Spec
 			if sourceField.Name == ClusterSelectorField || sourceField.Name == clusterRefsField ||
-				sourceField.Name == setRefsField {
+				sourceField.Name == setRefsField || sourceField.Name == restrictToAccessibleClustersField {
 
 				_, found := clusterPromotionProfileSpecField.FieldByName(sourceField.Name)
 				if found {

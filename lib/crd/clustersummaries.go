@@ -2092,6 +2092,18 @@ spec:
                       When set to true, when any mounted ConfigMap/Secret is modified, Sveltos automatically
                       starts a rolling upgrade for Deployment/StatefulSet/DaemonSet instances mounting it.
                     type: boolean
+                  restrictToAccessibleClusters:
+                    default: false
+                    description: |-
+                      RestrictToAccessibleClusters, when set to true and the ServiceAccount labels
+                      (projectsveltos.io/serviceaccount-name and projectsveltos.io/serviceaccount-namespace) are set,
+                      makes Sveltos first find all the matching clusters (clusterSelector, clusterRefs, setRefs
+                      and dependencies), then discard the ones the ServiceAccount is not allowed to get
+                      (Kubernetes RBAC, evaluated in the management cluster).
+                      If the ServiceAccount labels are not set (or are empty), no cluster is selected.
+                      Changes to the permissions of the ServiceAccount are detected when the ClusterProfile/Profile
+                      is periodically re-evaluated, not immediately.
+                    type: boolean
                   setRefs:
                     description: |-
                       SetRefs identifies referenced (cluster)Sets.

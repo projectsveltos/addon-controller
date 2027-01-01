@@ -860,6 +860,104 @@ var _ = Describe("ClustersummaryDeployer", func() {
 		Expect(fs).ToNot(BeNil())
 		Expect(fs.Status).To(Equal(libsveltosv1beta1.FeatureStatusFailedNonRetriable))
 	})
+
+	It("proceedDeployingFeature returns a failed result without queuing an immediate retry", func() {
+		initObjects := []client.Object{clusterSummary, clusterProfile, cluster}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(initObjects...).WithObjects(initObjects...).Build()
+
+		f := controllers.GetHandlersForFeature(libsveltosv1beta1.FeatureResources)
+		hash := []byte(randomString())
+		failErr := errors.New("chart digest mismatch")
+
+		fakeDep := fakedeployer.GetClient(context.TODO(), logger, c)
+		fakeDep.StoreResult(clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
+			clusterSummary.Name, string(libsveltosv1beta1.FeatureResources), libsveltosv1beta1.ClusterTypeCapi, false,
+			failErr)
+		dep := &optionsRecorderDeployer{DeployerInterface: fakeDep}
+		reconciler := getClusterSummaryReconciler(c, dep)
+
+		// First reconcile picks up the failed result: it must record the failure and return the error
+		// without queuing another Deploy right away, so NextReconcileTime backoff can pace retries.
+		clusterSummaryScope := getClusterSummaryScope(c, logger, clusterProfile, clusterSummary)
+		err := controllers.ProceedDeployingFeature(reconciler, context.TODO(), clusterSummaryScope, f,
+			false, true, hash, logger)
+		Expect(err).To(MatchError(failErr))
+		Expect(dep.deployCalls).To(Equal(0))
+
+		fs := controllers.GetFeatureSummaryForFeatureID(clusterSummary, libsveltosv1beta1.FeatureResources)
+		Expect(fs).ToNot(BeNil())
+		Expect(fs.Status).To(Equal(libsveltosv1beta1.FeatureStatusFailed))
+		Expect(fs.ConsecutiveFailures).To(Equal(uint(1)))
+
+		// The real deployer removes a result once GetResult reads it; fakedeployer does not,
+		// so clear the consumed entry before simulating the next reconcile after backoff.
+		fakeDep.CleanupEntries(clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
+			clusterSummary.Name, string(libsveltosv1beta1.FeatureResources), libsveltosv1beta1.ClusterTypeCapi, false)
+
+		// Next reconcile after backoff: previous result was consumed, so ProceedDeployingFeature queues the retry.
+		err = controllers.ProceedDeployingFeature(reconciler, context.TODO(), clusterSummaryScope, f,
+			false, true, hash, logger)
+		Expect(err).ToNot(BeNil())
+		Expect(err.Error()).To(Equal("request is queued"))
+		Expect(dep.deployCalls).To(Equal(1))
+
+		// When the configuration hash changes (isConfigSame == false), ProceedDeployingFeature
+		// ignores any previous failed result and queues immediately.
+		fakeDep.StoreResult(clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
+			clusterSummary.Name, string(libsveltosv1beta1.FeatureResources), libsveltosv1beta1.ClusterTypeCapi, false,
+			failErr)
+		err = controllers.ProceedDeployingFeature(reconciler, context.TODO(), clusterSummaryScope, f,
+			false, false, []byte(randomString()), logger)
+		Expect(err).ToNot(BeNil())
+		Expect(err.Error()).To(Equal("request is queued"))
+		Expect(dep.deployCalls).To(Equal(2))
+	})
+
+	It("undeployFeature returns a failed cleanup result without queuing an immediate retry", func() {
+		clusterSummary.Spec.ClusterProfileSpec.PolicyRefs = []configv1beta1.PolicyRef{
+			{
+				Namespace: randomString(),
+				Name:      randomString(),
+				Kind:      string(libsveltosv1beta1.ConfigMapReferencedResourceKind),
+			},
+		}
+		clusterSummary.Status.FeatureSummaries = []configv1beta1.FeatureSummary{
+			{FeatureID: libsveltosv1beta1.FeatureResources, Status: libsveltosv1beta1.FeatureStatusRemoving},
+		}
+
+		initObjects := []client.Object{clusterSummary, clusterProfile, cluster}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(initObjects...).WithObjects(initObjects...).Build()
+
+		f := controllers.GetHandlersForFeature(libsveltosv1beta1.FeatureResources)
+		failErr := errors.New("cluster unreachable")
+
+		fakeDep := fakedeployer.GetClient(context.TODO(), logger, c)
+		fakeDep.StoreResult(clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
+			clusterSummary.Name, string(libsveltosv1beta1.FeatureResources), libsveltosv1beta1.ClusterTypeCapi, true,
+			failErr)
+		dep := &optionsRecorderDeployer{DeployerInterface: fakeDep}
+		reconciler := getClusterSummaryReconciler(c, dep)
+		clusterSummaryScope := getClusterSummaryScope(c, logger, clusterProfile, clusterSummary)
+
+		// First reconcile picks up the failed cleanup: record failure and return without re-queuing.
+		err := controllers.UndeployFeature(reconciler, context.TODO(), clusterSummaryScope, f, logger)
+		Expect(err).To(MatchError(failErr))
+		Expect(dep.deployCalls).To(Equal(0))
+
+		fs := controllers.GetFeatureSummaryForFeatureID(clusterSummary, libsveltosv1beta1.FeatureResources)
+		Expect(fs).ToNot(BeNil())
+		Expect(fs.Status).To(Equal(libsveltosv1beta1.FeatureStatusFailed))
+
+		// Clear the consumed result (fakedeployer keeps results across GetResult reads) and
+		// verify the next reconcile after deleteRequeueAfter queues the cleanup retry.
+		fakeDep.CleanupEntries(clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
+			clusterSummary.Name, string(libsveltosv1beta1.FeatureResources), libsveltosv1beta1.ClusterTypeCapi, true)
+
+		err = controllers.UndeployFeature(reconciler, context.TODO(), clusterSummaryScope, f, logger)
+		Expect(err).ToNot(BeNil())
+		Expect(err.Error()).To(Equal("cleanup request is queued"))
+		Expect(dep.deployCalls).To(Equal(1))
+	})
 })
 
 var _ = Describe("Convert result", func() {

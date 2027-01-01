@@ -661,8 +661,8 @@ var (
 	GetDynamicResourceInterface              = getDynamicResourceInterface
 	IsNamespaceNotFound                      = isNamespaceNotFound
 	UpdateResourceCreatingNamespace          = updateResourceCreatingNamespace
-	WrapActionConfigFast                     = wrapActionConfigFast
 	EnableFastSSAUpgrade                     = enableFastSSAUpgrade
+	UseParallelApply                         = useParallelApply
 	SplitSameKindWaves                       = splitSameKindWaves
 )
 

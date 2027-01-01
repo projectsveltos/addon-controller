@@ -2419,9 +2419,7 @@ func upgradeRelease(ctx context.Context, clusterSummary *configv1beta1.ClusterSu
 
 	patches = append(patches, driftExclusionPatches...)
 
-	if !getForceValue(requestedChart.Options) &&
-		prevApplyMethod == string(releasev1.ApplyMethodServerSideApply) {
-
+	if useParallelApply(requestedChart.Options, prevApplyMethod) {
 		defer enableFastSSAUpgrade(actionConfig)()
 	}
 
@@ -3115,7 +3113,6 @@ func actionConfigInit(ctx context.Context, namespace, kubeconfig string, registr
 	if err != nil {
 		return nil, err
 	}
-	wrapActionConfigFast(actionConfig)
 
 	registryClient, err := getRegistryClient(namespace, registryOptions, enableClientCache)
 	if err != nil {
@@ -4796,6 +4793,25 @@ func getCleanupOnFailValue(options *configv1beta1.HelmOptions) bool {
 	}
 
 	return false
+}
+
+func getParallelApplyValue(options *configv1beta1.HelmOptions) bool {
+	if options != nil {
+		return options.UpgradeOptions.ParallelApply
+	}
+
+	return false
+}
+
+// useParallelApply returns true when the upgrade can apply resources concurrently. Force uses
+// replace instead of server-side apply; cleanupOnFail deletes what Helm reports as created and
+// atomic rolls back through the same client: none of them is supported by the parallel path.
+func useParallelApply(options *configv1beta1.HelmOptions, prevApplyMethod string) bool {
+	return getParallelApplyValue(options) &&
+		!getForceValue(options) &&
+		!getCleanupOnFailValue(options) &&
+		!getAtomicHelmValue(options) &&
+		prevApplyMethod == string(releasev1.ApplyMethodServerSideApply)
 }
 
 func getSubNotesValue(options *configv1beta1.HelmOptions) bool {

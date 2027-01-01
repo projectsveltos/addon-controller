@@ -17,9 +17,8 @@ limitations under the License.
 package controllers
 
 import (
-	"io"
+	"errors"
 	"sync"
-	"sync/atomic"
 
 	"helm.sh/helm/v4/pkg/action"
 	"helm.sh/helm/v4/pkg/kube"
@@ -32,57 +31,38 @@ const (
 	defaultWaveSliceCap  = 4
 )
 
-// wrapActionConfigFast wraps actionConfig.KubeClient with fastHelmKubeClient.
-// Capabilities are left nil so Helm refreshes them after installing CRDs and
-// charts gating objects on .Capabilities.APIVersions.Has see newly added CRDs.
-func wrapActionConfigFast(actionConfig *action.Configuration) {
-	if actionConfig == nil {
-		return
-	}
-	if kc, ok := actionConfig.KubeClient.(*kube.Client); ok {
-		actionConfig.KubeClient = &fastHelmKubeClient{Client: kc}
-	}
-}
-
-// enableFastSSAUpgrade enables parallel SSA updates on actionConfig's
-// fastHelmKubeClient and returns a restore function. Callers must only enable
-// this for non-DryRun, non-ForceReplace upgrades whose previous release used SSA.
+// enableFastSSAUpgrade wraps actionConfig.KubeClient with fastHelmKubeClient for
+// the duration of an upgrade and returns a restore function.
+//
+// Callers must only enable this for non-dry-run, SSA-to-SSA upgrades where force,
+// cleanupOnFail, and atomic are all disabled: Update ignores the ClientUpdateOption
+// values passed by Helm and always applies resources with Server-Side Apply and
+// ForceConflicts enabled.
 func enableFastSSAUpgrade(actionConfig *action.Configuration) func() {
 	if actionConfig == nil {
 		return func() {}
 	}
-	fk, ok := actionConfig.KubeClient.(*fastHelmKubeClient)
+	kc, ok := actionConfig.KubeClient.(*kube.Client)
 	if !ok {
 		return func() {}
 	}
-	prev := fk.fastSSAUpdate.Swap(true)
+	actionConfig.KubeClient = &fastHelmKubeClient{Client: kc}
 	return func() {
-		fk.fastSSAUpdate.Store(prev)
+		actionConfig.KubeClient = kc
 	}
 }
 
-// fastHelmKubeClient wraps Helm's *kube.Client to:
-//   - skip the redundant /version ping in IsReachable (real API calls surface unreachability immediately),
-//   - skip client-side OpenAPI schema downloads in Build (server-side Strict SSA validates on apply),
-//   - skip per-object pre-GETs and apply consecutive same-kind resource waves concurrently during
-//     steady-state SSA upgrades when no resources are being deleted.
+// fastHelmKubeClient wraps Helm's *kube.Client to skip per-object pre-GETs and
+// apply consecutive same-kind resource waves concurrently during steady-state
+// Server-Side Apply upgrades when no resources are being deleted.
 type fastHelmKubeClient struct {
 	*kube.Client
-	fastSSAUpdate atomic.Bool
-}
-
-func (f *fastHelmKubeClient) IsReachable() error {
-	return nil
-}
-
-func (f *fastHelmKubeClient) Build(reader io.Reader, _ bool) (kube.ResourceList, error) {
-	return f.Client.Build(reader, false)
 }
 
 func (f *fastHelmKubeClient) Update(originals, targets kube.ResourceList,
 	options ...kube.ClientUpdateOption) (*kube.Result, error) {
 
-	if !f.fastSSAUpdate.Load() || len(originals.Difference(targets)) > 0 {
+	if len(originals.Difference(targets)) > 0 {
 		return f.Client.Update(originals, targets, options...)
 	}
 
@@ -97,6 +77,7 @@ func (f *fastHelmKubeClient) Update(originals, targets kube.ResourceList,
 		Updated: make(kube.ResourceList, 0, len(targets)),
 	}
 
+	var allErrs []error
 	for _, wave := range splitSameKindWaves(targets) {
 		applied, err := f.applyWaveParallel(wave, ssaOpts...)
 		for _, info := range applied {
@@ -107,10 +88,10 @@ func (f *fastHelmKubeClient) Update(originals, targets kube.ResourceList,
 			}
 		}
 		if err != nil {
-			return res, err
+			allErrs = append(allErrs, err)
 		}
 	}
-	return res, nil
+	return res, errors.Join(allErrs...)
 }
 
 func (f *fastHelmKubeClient) applyWaveParallel(wave kube.ResourceList,
@@ -138,17 +119,15 @@ func (f *fastHelmKubeClient) applyWaveParallel(wave kube.ResourceList,
 	wg.Wait()
 
 	succeeded := make(kube.ResourceList, 0, len(wave))
-	var firstErr error
+	var waveErrs []error
 	for i, info := range wave {
 		if errs[i] != nil {
-			if firstErr == nil {
-				firstErr = errs[i]
-			}
+			waveErrs = append(waveErrs, errs[i])
 			continue
 		}
 		succeeded = append(succeeded, info)
 	}
-	return succeeded, firstErr
+	return succeeded, errors.Join(waveErrs...)
 }
 
 type helmResourceKey struct {

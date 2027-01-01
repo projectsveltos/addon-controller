@@ -29,6 +29,7 @@ import (
 	chartcommon "helm.sh/helm/v4/pkg/chart/common"
 	chartv2 "helm.sh/helm/v4/pkg/chart/v2"
 	"helm.sh/helm/v4/pkg/kube"
+	releasev1 "helm.sh/helm/v4/pkg/release/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -38,21 +39,19 @@ import (
 	"k8s.io/cli-runtime/pkg/resource"
 	"k8s.io/client-go/rest"
 
+	configv1beta1 "github.com/projectsveltos/addon-controller/api/v1beta1"
 	"github.com/projectsveltos/addon-controller/controllers"
 )
 
 type helmCountingRT struct {
-	base    http.RoundTripper
-	openAPI atomic.Int64
-	getCMs  atomic.Int64
-	patCMs  atomic.Int64
+	base   http.RoundTripper
+	getCMs atomic.Int64
+	patCMs atomic.Int64
 }
 
 func (c *helmCountingRT) RoundTrip(req *http.Request) (*http.Response, error) {
 	p := req.URL.Path
 	switch {
-	case strings.HasPrefix(p, "/openapi"):
-		c.openAPI.Add(1)
 	case strings.Contains(p, "/configmaps/") && req.Method == http.MethodGet:
 		c.getCMs.Add(1)
 	case strings.Contains(p, "/configmaps/") && req.Method == http.MethodPatch:
@@ -62,7 +61,6 @@ func (c *helmCountingRT) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func (c *helmCountingRT) reset() {
-	c.openAPI.Store(0)
 	c.getCMs.Store(0)
 	c.patCMs.Store(0)
 }
@@ -93,6 +91,33 @@ data:
 }
 
 var _ = Describe("Fast Helm SSA upgrade", func() {
+	It("gates parallel apply on UpgradeOptions.ParallelApply and incompatible flags", func() {
+		ssa := string(releasev1.ApplyMethodServerSideApply)
+		csa := string(releasev1.ApplyMethodClientSideApply)
+
+		Expect(controllers.UseParallelApply(nil, ssa)).To(BeFalse())
+		Expect(controllers.UseParallelApply(&configv1beta1.HelmOptions{}, ssa)).To(BeFalse())
+
+		enabled := &configv1beta1.HelmOptions{
+			UpgradeOptions: configv1beta1.HelmUpgradeOptions{ParallelApply: true},
+		}
+		Expect(controllers.UseParallelApply(enabled, ssa)).To(BeTrue())
+		Expect(controllers.UseParallelApply(enabled, csa)).To(BeFalse())
+		Expect(controllers.UseParallelApply(enabled, "")).To(BeFalse())
+
+		withForce := enabled.DeepCopy()
+		withForce.UpgradeOptions.Force = true
+		Expect(controllers.UseParallelApply(withForce, ssa)).To(BeFalse())
+
+		withCleanupOnFail := enabled.DeepCopy()
+		withCleanupOnFail.UpgradeOptions.CleanupOnFail = true
+		Expect(controllers.UseParallelApply(withCleanupOnFail, ssa)).To(BeFalse())
+
+		withAtomic := enabled.DeepCopy()
+		withAtomic.Atomic = true
+		Expect(controllers.UseParallelApply(withAtomic, ssa)).To(BeFalse())
+	})
+
 	It("splits Helm ResourceList into same-kind waves while preserving order and splitting duplicates", func() {
 		mk := func(kind, name string) *resource.Info {
 			return &resource.Info{
@@ -119,7 +144,7 @@ var _ = Describe("Fast Helm SSA upgrade", func() {
 		Expect(waves[3]).To(HaveLen(2))
 	})
 
-	It("applies SSA upgrades without OpenAPI downloads or per-object GETs and falls back on deletions", func() {
+	It("applies SSA upgrades without per-object GETs and falls back on deletions", func() {
 		nsName := randomString()
 		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: nsName}}
 		Expect(testEnv.Create(context.TODO(), ns)).To(Succeed())
@@ -136,7 +161,6 @@ var _ = Describe("Fast Helm SSA upgrade", func() {
 			ac := new(action.Configuration)
 			getter := controllers.NewRestConfigGetter(cfg, nsName)
 			Expect(ac.Init(getter, nsName, "secret")).To(Succeed())
-			controllers.WrapActionConfigFast(ac)
 			if fastUpgrade {
 				controllers.EnableFastSSAUpgrade(ac)
 			}
@@ -165,7 +189,6 @@ var _ = Describe("Fast Helm SSA upgrade", func() {
 		_, err = upg.Run(releaseName, buildConfigMapHelmChart(objCount), map[string]any{"v": testValue2})
 		Expect(err).To(BeNil())
 
-		Expect(rec.openAPI.Load()).To(Equal(int64(0)))
 		Expect(rec.getCMs.Load()).To(Equal(int64(0)))
 		Expect(rec.patCMs.Load()).To(Equal(int64(objCount)))
 
@@ -195,79 +218,112 @@ var _ = Describe("Fast Helm SSA upgrade", func() {
 		}
 	})
 
-	It("renders templates gated on .Capabilities.APIVersions.Has for CRDs installed by the same chart", func() {
+	It("continues applying remaining objects and waves when a middle object is rejected and returns the error", func() {
 		nsName := randomString()
 		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: nsName}}
 		Expect(testEnv.Create(context.TODO(), ns)).To(Succeed())
 		Expect(waitForObject(context.TODO(), testEnv.Client, ns)).To(Succeed())
 
-		ac := new(action.Configuration)
-		getter := controllers.NewRestConfigGetter(rest.CopyConfig(testEnv.Config), nsName)
-		Expect(ac.Init(getter, nsName, "secret")).To(Succeed())
-		controllers.WrapActionConfigFast(ac)
-
-		crdGroup := "cap" + randomString() + ".example.com"
-		gatedChart := &chartv2.Chart{
+		ch := &chartv2.Chart{
 			Metadata: &chartv2.Metadata{
-				Name:       "cap-gated",
+				Name:       "fast-ssa-partial-err",
 				Version:    outdatedCheckChartVersion,
 				APIVersion: testHelmChartAPIV2,
 			},
-			Files: []*chartcommon.File{
-				{
-					Name: "crds/widget.yaml",
-					Data: []byte(fmt.Sprintf(`apiVersion: apiextensions.k8s.io/v1
-kind: CustomResourceDefinition
-metadata:
-  name: widgets.%s
-spec:
-  group: %s
-  scope: Cluster
-  names:
-    kind: Widget
-    listKind: WidgetList
-    plural: widgets
-    singular: widget
-  versions:
-  - name: v1
-    served: true
-    storage: true
-    schema:
-      openAPIV3Schema:
-        type: object
-        x-kubernetes-preserve-unknown-fields: true
-`, crdGroup, crdGroup)),
-				},
-			},
 			Templates: []*chartcommon.File{
 				{
-					Name: "templates/gated.yaml",
-					Data: []byte(fmt.Sprintf(`{{- if .Capabilities.APIVersions.Has "%s/v1" }}
-apiVersion: v1
+					Name: "templates/01-cm-before.yaml",
+					Data: []byte(`apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ .Release.Name }}-gated
+  name: {{ .Release.Name }}-before
 data:
-  rendered: "yes"
-{{- end }}
-`, crdGroup)),
+  v: "{{ .Values.v }}"
+`),
+				},
+				{
+					Name: "templates/02-cm-immutable.yaml",
+					Data: []byte(`apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-immutable
+immutable: true
+data:
+  v: "{{ .Values.v }}"
+`),
+				},
+				{
+					Name: "templates/03-cm-after.yaml",
+					Data: []byte(`apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-after
+data:
+  v: "{{ .Values.v }}"
+`),
+				},
+				{
+					Name: "templates/04-secret-next-wave.yaml",
+					Data: []byte(`apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ .Release.Name }}-next-wave
+stringData:
+  v: "{{ .Values.v }}"
+`),
 				},
 			},
 		}
 
-		relName := "cap-" + randomString()
-		inst := action.NewInstall(ac)
+		newActionCfg := func(fastUpgrade bool) *action.Configuration {
+			ac := new(action.Configuration)
+			getter := controllers.NewRestConfigGetter(rest.CopyConfig(testEnv.Config), nsName)
+			Expect(ac.Init(getter, nsName, "secret")).To(Succeed())
+			if fastUpgrade {
+				controllers.EnableFastSSAUpgrade(ac)
+			}
+			return ac
+		}
+
+		relName := "err-" + randomString()
+		inst := action.NewInstall(newActionCfg(false))
 		inst.ReleaseName = relName
 		inst.Namespace = nsName
 		inst.ServerSideApply = true
 		inst.ForceConflicts = true
 		inst.WaitStrategy = kube.HookOnlyStrategy
-		_, err := inst.Run(gatedChart, nil)
+		_, err := inst.Run(ch, map[string]any{"v": testValue1})
 		Expect(err).To(BeNil())
 
-		gatedCM := &corev1.ConfigMap{}
+		upg := action.NewUpgrade(newActionCfg(true))
+		upg.Namespace = nsName
+		upg.ServerSideApply = testTrueValue
+		upg.ForceConflicts = true
+		upg.MaxHistory = 2
+		upg.WaitStrategy = kube.HookOnlyStrategy
+		_, err = upg.Run(relName, ch, map[string]any{"v": testValue2})
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("immutable"))
+
+		// Sibling objects in the same wave and objects in subsequent waves must still be updated.
+		cmBefore := &corev1.ConfigMap{}
 		Expect(testEnv.Get(context.TODO(),
-			types.NamespacedName{Namespace: nsName, Name: relName + "-gated"}, gatedCM)).To(Succeed())
-		Expect(gatedCM.Data["rendered"]).To(Equal("yes"))
+			types.NamespacedName{Namespace: nsName, Name: relName + "-before"}, cmBefore)).To(Succeed())
+		Expect(cmBefore.Data["v"]).To(Equal(testValue2))
+
+		cmAfter := &corev1.ConfigMap{}
+		Expect(testEnv.Get(context.TODO(),
+			types.NamespacedName{Namespace: nsName, Name: relName + "-after"}, cmAfter)).To(Succeed())
+		Expect(cmAfter.Data["v"]).To(Equal(testValue2))
+
+		cmImmutable := &corev1.ConfigMap{}
+		Expect(testEnv.Get(context.TODO(),
+			types.NamespacedName{Namespace: nsName, Name: relName + "-immutable"}, cmImmutable)).To(Succeed())
+		Expect(cmImmutable.Data["v"]).To(Equal(testValue1))
+
+		secNextWave := &corev1.Secret{}
+		Expect(testEnv.Get(context.TODO(),
+			types.NamespacedName{Namespace: nsName, Name: relName + "-next-wave"}, secNextWave)).To(Succeed())
+		Expect(string(secNextWave.Data["v"])).To(Equal(testValue2))
 	})
 })

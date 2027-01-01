@@ -436,6 +436,15 @@ type HelmUpgradeOptions struct {
 	// +kubebuilder:default:=false
 	// +optional
 	TakeOwnership bool `json:"takeOwnership,omitempty"`
+
+	// ParallelApply, when set to true, applies consecutive same-kind resources
+	// concurrently during Server-Side Apply upgrades instead of one by one.
+	// Ignored (using Helm's default sequential upgrade) when Force, CleanupOnFail,
+	// or Atomic is set, when objects are being removed, or when the previous
+	// release did not use Server-Side Apply.
+	// +kubebuilder:default:=false
+	// +optional
+	ParallelApply bool `json:"parallelApply,omitempty"`
 }
 
 type HelmUninstallOptions struct {

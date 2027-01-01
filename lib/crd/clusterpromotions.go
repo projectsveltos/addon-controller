@@ -427,6 +427,15 @@ spec:
                                     MaxHistory limits the maximum number of revisions saved per release
                                     Default to 2
                                   type: integer
+                                parallelApply:
+                                  default: false
+                                  description: |-
+                                    ParallelApply, when set to true, applies consecutive same-kind resources
+                                    concurrently during Server-Side Apply upgrades instead of one by one.
+                                    Ignored (using Helm's default sequential upgrade) when Force, CleanupOnFail,
+                                    or Atomic is set, when objects are being removed, or when the previous
+                                    release did not use Server-Side Apply.
+                                  type: boolean
                                 recreate:
                                   default: false
                                   description: |-

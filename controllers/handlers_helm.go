@@ -3113,6 +3113,7 @@ func actionConfigInit(ctx context.Context, namespace, kubeconfig string, registr
 	if err != nil {
 		return nil, err
 	}
+	wrapActionConfigSkipReachable(actionConfig)
 
 	registryClient, err := getRegistryClient(namespace, registryOptions, enableClientCache)
 	if err != nil {
@@ -3122,6 +3123,27 @@ func actionConfigInit(ctx context.Context, namespace, kubeconfig string, registr
 	actionConfig.RegistryClient = registryClient
 
 	return actionConfig, nil
+}
+
+// skipReachableHelmKubeClient wraps Helm's *kube.Client to skip the /version
+// pre-flight ping in IsReachable; the real API calls that follow surface
+// unreachability immediately without an extra round trip. Embedding *kube.Client
+// preserves optional interfaces such as kube.InterfaceWaitOptions.
+type skipReachableHelmKubeClient struct {
+	*kube.Client
+}
+
+func (*skipReachableHelmKubeClient) IsReachable() error {
+	return nil
+}
+
+func wrapActionConfigSkipReachable(actionConfig *action.Configuration) {
+	if actionConfig == nil {
+		return
+	}
+	if kc, ok := actionConfig.KubeClient.(*kube.Client); ok {
+		actionConfig.KubeClient = &skipReachableHelmKubeClient{Client: kc}
+	}
 }
 
 func isChartInstallable(ch chartbase.Charter) bool {

@@ -665,6 +665,7 @@ var (
 	EnableFastSSAUpgrade                     = enableFastSSAUpgrade
 	UseParallelApply                         = useParallelApply
 	SplitSameKindWaves                       = splitSameKindWaves
+	WrapActionConfigSkipReachable            = wrapActionConfigSkipReachable
 )
 
 // TestWatcherManager exposes an isolated watcher manager for tests.

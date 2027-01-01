@@ -42,13 +42,21 @@ func enableFastSSAUpgrade(actionConfig *action.Configuration) func() {
 	if actionConfig == nil {
 		return func() {}
 	}
-	kc, ok := actionConfig.KubeClient.(*kube.Client)
-	if !ok {
+	prev := actionConfig.KubeClient
+	var kc *kube.Client
+	var skipReachable bool
+	switch c := prev.(type) {
+	case *kube.Client:
+		kc = c
+	case *skipReachableHelmKubeClient:
+		kc = c.Client
+		skipReachable = true
+	default:
 		return func() {}
 	}
-	actionConfig.KubeClient = &fastHelmKubeClient{Client: kc}
+	actionConfig.KubeClient = &fastHelmKubeClient{Client: kc, skipReachable: skipReachable}
 	return func() {
-		actionConfig.KubeClient = kc
+		actionConfig.KubeClient = prev
 	}
 }
 
@@ -57,6 +65,14 @@ func enableFastSSAUpgrade(actionConfig *action.Configuration) func() {
 // Server-Side Apply upgrades when no resources are being deleted.
 type fastHelmKubeClient struct {
 	*kube.Client
+	skipReachable bool
+}
+
+func (f *fastHelmKubeClient) IsReachable() error {
+	if f.skipReachable {
+		return nil
+	}
+	return f.Client.IsReachable()
 }
 
 func (f *fastHelmKubeClient) Update(originals, targets kube.ResourceList,

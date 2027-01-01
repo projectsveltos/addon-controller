@@ -59,7 +59,6 @@ import (
 	"github.com/projectsveltos/libsveltos/lib/clustercache"
 	"github.com/projectsveltos/libsveltos/lib/clusterproxy"
 	"github.com/projectsveltos/libsveltos/lib/deployer"
-	"github.com/projectsveltos/libsveltos/lib/k8s_utils"
 	logs "github.com/projectsveltos/libsveltos/lib/logsettings"
 	"github.com/projectsveltos/libsveltos/lib/mgmtagent"
 	"github.com/projectsveltos/libsveltos/lib/patcher"
@@ -1460,7 +1459,7 @@ func getDynamicResourceInterface(ctx context.Context, deployingToMgmtCluster boo
 	logger logr.Logger) (dynamic.ResourceInterface, error) {
 
 	if deployingToMgmtCluster || clusterSummary == nil {
-		return k8s_utils.GetDynamicResourceInterface(destConfig, gvk, namespace)
+		return getManagementClusterDynamicResourceInterface(destConfig, gvk, namespace)
 	}
 
 	adminNamespace, adminName := getClusterSummaryAdmin(clusterSummary)
@@ -1472,6 +1471,10 @@ func getDynamicResourceInterface(ctx context.Context, deployingToMgmtCluster boo
 func getMapperAndDynamicClient(ctx context.Context, isMgmtCluster bool, localConfig, remoteConfig *rest.Config,
 	clusterSummary *configv1beta1.ClusterSummary, logger logr.Logger,
 ) (meta.RESTMapper, dynamic.Interface, bool, error) {
+
+	if isMgmtCluster && isManagementClusterRestConfig(localConfig) && isUnimpersonatedManagementConfig(remoteConfig) {
+		return managementClusterMapper, managementClusterDynamicClient, true, nil
+	}
 
 	adminNamespace, adminName := getClusterSummaryAdmin(clusterSummary)
 	if !isMgmtCluster && adminName == "" {
@@ -1586,7 +1589,12 @@ func processDeployedGVKs(ctx context.Context, isMgmtCluster bool, remoteConfig *
 		logger.V(logs.LogDebug).Info(fmt.Sprintf("removing stale resources for GVK %s", deployedGVKs[i].String()))
 		mapping, err := mapper.RESTMapping(deployedGVKs[i].GroupKind(), deployedGVKs[i].Version)
 		if err != nil && isCachedMapper && meta.IsNoMatchError(err) {
-			resetManagedDiscoveryMapper(clusterSummary)
+			if isMgmtCluster {
+				invalidateManagementClusterCachedDiscover()
+				resetManagementClusterMapper()
+			} else {
+				resetManagedDiscoveryMapper(clusterSummary)
+			}
 			mapping, err = mapper.RESTMapping(deployedGVKs[i].GroupKind(), deployedGVKs[i].Version)
 		}
 		if err != nil {

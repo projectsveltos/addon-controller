@@ -31,10 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
-	"k8s.io/client-go/discovery"
-	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
-	"k8s.io/client-go/restmapper"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -399,31 +396,10 @@ func (m *manager) startWatcher(ctx context.Context, gvk *schema.GroupVersionKind
 // getListerWatcher returns a cache.ListerWatcher scoped to gvk's resource, cluster-wide -
 // matching the scope the previous SharedIndexInformer-based watcher used.
 func (m *manager) getListerWatcher(gvk *schema.GroupVersionKind) (cache.ListerWatcher, error) {
-	d, err := dynamic.NewForConfig(m.config)
+	resourceClient, err := getManagementClusterDynamicResourceInterface(m.config, *gvk, metav1.NamespaceAll)
 	if err != nil {
 		return nil, err
 	}
-
-	dc := discovery.NewDiscoveryClientForConfigOrDie(m.config)
-	groupResources, err := restmapper.GetAPIGroupResources(dc)
-	if err != nil {
-		return nil, err
-	}
-	mapper := restmapper.NewDiscoveryRESTMapper(groupResources)
-
-	mapping, err := mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
-	if err != nil {
-		// getListerWatcher is only called after verifying resource is installed.
-		return nil, err
-	}
-
-	resourceId := schema.GroupVersionResource{
-		Group:    gvk.Group,
-		Version:  gvk.Version,
-		Resource: mapping.Resource.Resource,
-	}
-
-	resourceClient := d.Resource(resourceId)
 
 	return &cache.ListWatch{
 		ListWithContextFunc: func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {

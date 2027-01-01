@@ -135,7 +135,8 @@ type releaseInfo struct {
 	Values           map[string]interface{} `json:"values"`
 	// FullValues is the coalesced result of chart defaults and user-supplied Config values.
 	// Used to check whether Sveltos's desired values are already reflected in the deployed release.
-	FullValues map[string]interface{} `json:"-"`
+	FullValues  map[string]interface{} `json:"-"`
+	ApplyMethod string                 `json:"-"`
 
 	// The two fields below are only set in pull mode, when the chart is staged for sveltos-applier.
 	// applyHash is the hash of what is staged for the chart: see getChartApplyHash. Empty when
@@ -1739,7 +1740,7 @@ func handleUpgrade(ctx context.Context, dCtx *deploymentContext,
 
 	var report *configv1beta1.ReleaseReport
 	logger.V(logs.LogDebug).Info("upgrade helm release")
-	helmRelease, err := doUpgradeRelease(ctx, dCtx, currentChart, kubeconfig, registryOptions, logger)
+	helmRelease, err := doUpgradeRelease(ctx, dCtx, currentChart, currentRelease.ApplyMethod, kubeconfig, registryOptions, logger)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -2128,7 +2129,7 @@ func installRelease(ctx context.Context, clusterSummary *configv1beta1.ClusterSu
 		// is still in use" error should be impossible.
 		// There is no constant defined in the helm library but this is an error seen more than once.
 		if strings.Contains(err.Error(), "cannot reuse a name that is still in use") {
-			_, err = upgradeRelease(ctx, clusterSummary, settings, requestedChart, kubeconfig, registryOptions,
+			_, err = upgradeRelease(ctx, clusterSummary, settings, requestedChart, "", kubeconfig, registryOptions,
 				values, mgmtResources, logger)
 			return nil, err
 		}
@@ -2367,7 +2368,7 @@ func locateLoadAndPrepareCRDs(ctx context.Context, upgradeClient *action.Upgrade
 }
 
 func upgradeRelease(ctx context.Context, clusterSummary *configv1beta1.ClusterSummary,
-	settings *cli.EnvSettings, requestedChart *configv1beta1.HelmChart,
+	settings *cli.EnvSettings, requestedChart *configv1beta1.HelmChart, prevApplyMethod,
 	kubeconfig string, registryOptions *registryClientOptions, values map[string]interface{},
 	mgmtResources map[string]*unstructured.Unstructured, logger logr.Logger) (*releasev1.Release, error) {
 
@@ -2417,6 +2418,10 @@ func upgradeRelease(ctx context.Context, clusterSummary *configv1beta1.ClusterSu
 	}
 
 	patches = append(patches, driftExclusionPatches...)
+
+	if useParallelApply(requestedChart.Options, prevApplyMethod) {
+		defer enableFastSSAUpgrade(actionConfig)()
+	}
 
 	upgradeClient := getHelmUpgradeClient(requestedChart, actionConfig, registryOptions, patches)
 
@@ -3181,6 +3186,7 @@ func getReleaseInfo(ctx context.Context, releaseName, releaseNamespace, kubeconf
 		Icon:             currentRelease.Chart.Metadata.Icon,
 		Values:           currentRelease.Config,
 		FullValues:       fullValues,
+		ApplyMethod:      currentRelease.ApplyMethod,
 	}
 
 	var t metav1.Time
@@ -3468,7 +3474,7 @@ func doUninstallRelease(ctx context.Context, clusterSummary *configv1beta1.Clust
 // doUpgradeRelease upgrades helm release in the Cluster.
 // No action in DryRun mode.
 func doUpgradeRelease(ctx context.Context, dCtx *deploymentContext,
-	requestedChart *configv1beta1.HelmChart,
+	requestedChart *configv1beta1.HelmChart, prevApplyMethod,
 	kubeconfig string, registryOptions *registryClientOptions, logger logr.Logger) (*releasev1.Release, error) {
 
 	if dCtx.clusterSummary.Spec.ClusterProfileSpec.SyncMode == configv1beta1.SyncModeDryRun {
@@ -3495,7 +3501,7 @@ func doUpgradeRelease(ctx context.Context, dCtx *deploymentContext,
 		return nil, err
 	}
 
-	return upgradeRelease(ctx, dCtx.clusterSummary, settings, requestedChart, kubeconfig, registryOptions,
+	return upgradeRelease(ctx, dCtx.clusterSummary, settings, requestedChart, prevApplyMethod, kubeconfig, registryOptions,
 		values, dCtx.mgmtResources, logger)
 }
 
@@ -4787,6 +4793,25 @@ func getCleanupOnFailValue(options *configv1beta1.HelmOptions) bool {
 	}
 
 	return false
+}
+
+func getParallelApplyValue(options *configv1beta1.HelmOptions) bool {
+	if options != nil {
+		return options.UpgradeOptions.ParallelApply
+	}
+
+	return false
+}
+
+// useParallelApply returns true when the upgrade can apply resources concurrently. Force uses
+// replace instead of server-side apply; cleanupOnFail deletes what Helm reports as created and
+// atomic rolls back through the same client: none of them is supported by the parallel path.
+func useParallelApply(options *configv1beta1.HelmOptions, prevApplyMethod string) bool {
+	return getParallelApplyValue(options) &&
+		!getForceValue(options) &&
+		!getCleanupOnFailValue(options) &&
+		!getAtomicHelmValue(options) &&
+		prevApplyMethod == string(releasev1.ApplyMethodServerSideApply)
 }
 
 func getSubNotesValue(options *configv1beta1.HelmOptions) bool {

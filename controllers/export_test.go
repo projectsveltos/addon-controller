@@ -662,6 +662,9 @@ var (
 	GetDynamicResourceInterface              = getDynamicResourceInterface
 	IsNamespaceNotFound                      = isNamespaceNotFound
 	UpdateResourceCreatingNamespace          = updateResourceCreatingNamespace
+	EnableFastSSAUpgrade                     = enableFastSSAUpgrade
+	UseParallelApply                         = useParallelApply
+	SplitSameKindWaves                       = splitSameKindWaves
 )
 
 // TestWatcherManager exposes an isolated watcher manager for tests.

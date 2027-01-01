@@ -401,6 +401,7 @@ var (
 	UpgradeCRDs            = upgradeCRDs
 	FindRemovedCRDVersions = findRemovedCRDVersions
 	WithRestConfig         = withRestConfig
+	GetReleaseInfo         = getReleaseInfo
 	GetHelmUpgradeClient   = getHelmUpgradeClient
 	GetHelmUninstallClient = getHelmUninstallClient
 )

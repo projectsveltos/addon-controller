@@ -3163,8 +3163,12 @@ func getCurrentRelease(ctx context.Context, releaseName, releaseNamespace, kubec
 		return nil, err
 	}
 
-	statusObject := action.NewStatus(actionConfig)
-	r, err := statusObject.Run(releaseName)
+	// Callers only need what Helm stores in the release Secret (status, revision, chart, values,
+	// manifest). action.Get returns exactly that. action.Status would in addition GET every object
+	// of the release from the managed cluster, one round trip per object, just to fill
+	// Info.Resources, which nothing here reads.
+	getObject := action.NewGet(actionConfig)
+	r, err := getObject.Run(releaseName)
 	if err != nil {
 		return nil, err
 	}

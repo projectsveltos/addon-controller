@@ -19,6 +19,7 @@ package controllers_test
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +34,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2/textlogger"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -40,6 +42,7 @@ import (
 
 	"github.com/projectsveltos/addon-controller/controllers"
 	libsveltosv1beta1 "github.com/projectsveltos/libsveltos/api/v1beta1"
+	"github.com/projectsveltos/libsveltos/lib/clustercache"
 	"github.com/projectsveltos/libsveltos/lib/deployer"
 	"github.com/projectsveltos/libsveltos/lib/sveltos_upgrade"
 )
@@ -52,8 +55,14 @@ var _ = Describe("ResourceSummary Deployer", func() {
 	})
 
 	It("deployDebuggingConfigurationCRD deploys DebuggingConfiguration CRD", func() {
-		Expect(controllers.DeployDebuggingConfigurationCRD(context.TODO(), testEnv.Config, "", "", "", "",
-			false, textlogger.NewLogger(textlogger.NewConfig()))).To(Succeed())
+		clusterNamespace := randomString()
+		clusterName := randomString()
+		clusterType := libsveltosv1beta1.ClusterTypeSveltos
+		clustercache.GetManager().StoreRestConfig(clusterNamespace, clusterName, clusterType, testEnv.Config)
+		defer clustercache.GetManager().RemoveCluster(clusterNamespace, clusterName, clusterType)
+
+		Expect(controllers.DeployDebuggingConfigurationCRD(context.TODO(), clusterNamespace, clusterName, "", "",
+			clusterType, false, textlogger.NewLogger(textlogger.NewConfig()))).To(Succeed())
 
 		// Eventual loop so testEnv Cache is synced
 		Eventually(func() error {
@@ -64,8 +73,14 @@ var _ = Describe("ResourceSummary Deployer", func() {
 	})
 
 	It("deployResourceSummaryCRD deploys ResourceSummary CRD", func() {
-		Expect(controllers.DeployResourceSummaryCRD(context.TODO(), testEnv.Config, "", "", "", "",
-			false, textlogger.NewLogger(textlogger.NewConfig()))).To(Succeed())
+		clusterNamespace := randomString()
+		clusterName := randomString()
+		clusterType := libsveltosv1beta1.ClusterTypeSveltos
+		clustercache.GetManager().StoreRestConfig(clusterNamespace, clusterName, clusterType, testEnv.Config)
+		defer clustercache.GetManager().RemoveCluster(clusterNamespace, clusterName, clusterType)
+
+		Expect(controllers.DeployResourceSummaryCRD(context.TODO(), clusterNamespace, clusterName, "", "",
+			clusterType, false, textlogger.NewLogger(textlogger.NewConfig()))).To(Succeed())
 
 		// Eventual loop so testEnv Cache is synced
 		Eventually(func() error {
@@ -73,6 +88,36 @@ var _ = Describe("ResourceSummary Deployer", func() {
 			return testEnv.Get(context.TODO(),
 				types.NamespacedName{Name: testResourceSummaryCRDName}, classifierCRD)
 		}, timeout, pollingInterval).Should(BeNil())
+	})
+
+	It("deployDriftDetectionCRDs does not repeat the discovery of the managed cluster at every call", func() {
+		counting := &discoveryCountingRT{}
+		wrappedCfg := rest.CopyConfig(testEnv.Config)
+		wrappedCfg.WrapTransport = func(rt http.RoundTripper) http.RoundTripper {
+			counting.base = rt
+			return counting
+		}
+
+		clusterNamespace := randomString()
+		clusterName := randomString()
+		clusterType := libsveltosv1beta1.ClusterTypeSveltos
+		clustercache.GetManager().StoreRestConfig(clusterNamespace, clusterName, clusterType, wrappedCfg)
+		defer clustercache.GetManager().RemoveCluster(clusterNamespace, clusterName, clusterType)
+
+		deployCRDs := func() error {
+			return controllers.DeployDriftDetectionCRDs(context.TODO(), clusterNamespace, clusterName,
+				"cs-"+randomString(), string(libsveltosv1beta1.FeatureResources), clusterType,
+				false, false, logger)
+		}
+
+		Expect(deployCRDs()).To(Succeed())
+		afterFirst := counting.discoveryCalls.Load()
+		Expect(afterFirst).To(BeNumerically(">", 0))
+
+		for range 3 {
+			Expect(deployCRDs()).To(Succeed())
+		}
+		Expect(counting.discoveryCalls.Load()).To(Equal(afterFirst))
 	})
 
 	It("deployDriftDetectionManagerInCluster deploys CRDs in cluster", func() {

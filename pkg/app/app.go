@@ -356,12 +356,12 @@ func initFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&registry, "registry", "",
 		"Container registry for drift-detection images. Defaults to docker.io/ if empty.")
 
-	const defautlRestConfigQPS = 40
+	const defautlRestConfigQPS = 200
 	fs.Float32Var(&restConfigQPS, "kube-api-qps", defautlRestConfigQPS,
 		fmt.Sprintf("Maximum queries per second from the controller client to the management cluster Kubernetes API server. "+
 			"Defaults to %d", defautlRestConfigQPS))
 
-	const defaultRestConfigBurst = 120
+	const defaultRestConfigBurst = 400
 	fs.IntVar(&restConfigBurst, "kube-api-burst", defaultRestConfigBurst,
 		fmt.Sprintf("Maximum number of queries that should be allowed in one burst from the controller client to the "+
 			"management cluster Kubernetes API server. Default %d", defaultRestConfigBurst))

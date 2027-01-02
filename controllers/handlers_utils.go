@@ -59,6 +59,7 @@ import (
 	"github.com/projectsveltos/libsveltos/lib/clustercache"
 	"github.com/projectsveltos/libsveltos/lib/clusterproxy"
 	"github.com/projectsveltos/libsveltos/lib/deployer"
+	"github.com/projectsveltos/libsveltos/lib/k8s_utils"
 	logs "github.com/projectsveltos/libsveltos/lib/logsettings"
 	"github.com/projectsveltos/libsveltos/lib/mgmtagent"
 	"github.com/projectsveltos/libsveltos/lib/patcher"
@@ -1458,8 +1459,11 @@ func getDynamicResourceInterface(ctx context.Context, deployingToMgmtCluster boo
 	clusterSummary *configv1beta1.ClusterSummary, gvk schema.GroupVersionKind, namespace string,
 	logger logr.Logger) (dynamic.ResourceInterface, error) {
 
-	if deployingToMgmtCluster || clusterSummary == nil {
+	if deployingToMgmtCluster {
 		return getManagementClusterDynamicResourceInterface(destConfig, gvk, namespace)
+	}
+	if clusterSummary == nil {
+		return k8s_utils.GetDynamicResourceInterface(destConfig, gvk, namespace)
 	}
 
 	adminNamespace, adminName := getClusterSummaryAdmin(clusterSummary)
@@ -1472,7 +1476,9 @@ func getMapperAndDynamicClient(ctx context.Context, isMgmtCluster bool, localCon
 	clusterSummary *configv1beta1.ClusterSummary, logger logr.Logger,
 ) (meta.RESTMapper, dynamic.Interface, bool, error) {
 
-	if isMgmtCluster && isManagementClusterRestConfig(localConfig) && isUnimpersonatedManagementConfig(remoteConfig) {
+	if isMgmtCluster && managementClusterMapper != nil &&
+		managementClusterDynamicClient != nil && !hasImpersonation(remoteConfig) {
+
 		return managementClusterMapper, managementClusterDynamicClient, true, nil
 	}
 

@@ -40,7 +40,6 @@ var (
 	managementClusterAPIReader client.Reader
 
 	managementClusterConfig          *rest.Config
-	managementClusterConfigHost      string
 	managementClusterDynamicClient   dynamic.Interface
 	managementClusterMapper          *restmapper.DeferredDiscoveryRESTMapper
 	managementClusterCachedDiscovery discovery.CachedDiscoveryInterface
@@ -60,10 +59,8 @@ var (
 func SetManagementClusterAccess(c client.Client, config *rest.Config, dc *discovery.DiscoveryClient) {
 	managementClusterClient = c
 	managementClusterConfig = config
-	managementClusterConfigHost = ""
 	managementClusterDynamicClient = nil
 	if config != nil {
-		managementClusterConfigHost = config.Host
 		if dynClient, err := dynamic.NewForConfig(config); err == nil {
 			managementClusterDynamicClient = dynClient
 		}
@@ -73,31 +70,23 @@ func SetManagementClusterAccess(c client.Client, config *rest.Config, dc *discov
 	managementClusterMapper = restmapper.NewDeferredDiscoveryRESTMapper(managementClusterCachedDiscovery)
 }
 
-func isManagementClusterRestConfig(restConfig *rest.Config) bool {
-	return restConfig != nil &&
-		managementClusterMapper != nil &&
-		managementClusterConfigHost != "" &&
-		restConfig.Host == managementClusterConfigHost
-}
-
-func isUnimpersonatedManagementConfig(restConfig *rest.Config) bool {
-	return isManagementClusterRestConfig(restConfig) &&
-		managementClusterDynamicClient != nil &&
-		restConfig.Impersonate.UserName == "" &&
-		len(restConfig.Impersonate.Groups) == 0 &&
-		len(restConfig.Impersonate.Extra) == 0 &&
-		restConfig.Impersonate.UID == ""
+func hasImpersonation(restConfig *rest.Config) bool {
+	return restConfig != nil && (restConfig.Impersonate.UserName != "" ||
+		len(restConfig.Impersonate.Groups) > 0 ||
+		len(restConfig.Impersonate.Extra) > 0 ||
+		restConfig.Impersonate.UID != "")
 }
 
 // getManagementClusterDynamicResourceInterface resolves gvk through the cached
 // management-cluster RESTMapper (resetting once on NoMatchError for newly
 // installed CRDs) and builds a dynamic.ResourceInterface using restConfig.
-// Reuses managementClusterDynamicClient when restConfig is unimpersonated, and
-// falls back to k8s_utils.GetDynamicResourceInterface for non-matching hosts.
+// Reuses managementClusterDynamicClient when restConfig is the unimpersonated
+// management-cluster config; builds a per-request dynamic client otherwise
+// (for example when tenant impersonation is set).
 func getManagementClusterDynamicResourceInterface(restConfig *rest.Config,
 	gvk schema.GroupVersionKind, namespace string) (dynamic.ResourceInterface, error) {
 
-	if !isManagementClusterRestConfig(restConfig) {
+	if managementClusterMapper == nil {
 		return k8s_utils.GetDynamicResourceInterface(restConfig, gvk, namespace)
 	}
 
@@ -112,7 +101,7 @@ func getManagementClusterDynamicResourceInterface(restConfig *rest.Config,
 	}
 
 	var dynClient dynamic.Interface
-	if isUnimpersonatedManagementConfig(restConfig) {
+	if restConfig == managementClusterConfig && managementClusterDynamicClient != nil && !hasImpersonation(restConfig) {
 		dynClient = managementClusterDynamicClient
 	} else {
 		dynClient, err = dynamic.NewForConfig(restConfig)

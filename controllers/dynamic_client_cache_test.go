@@ -141,10 +141,10 @@ var _ = Describe("Cached dynamic resource interface", func() {
 		_, _ = dr.Get(context.TODO(), "nonexistent-"+randomString(), metav1.GetOptions{})
 		Expect(sawImpersonate.Load()).To(Equal("system:serviceaccount:tenant-a:admin"))
 
-		// A config targeting a different host must fall back to k8s_utils and fail.
+		// When not targeting the management cluster and clusterSummary is nil, fall back to k8s_utils.
 		brokenCfg := rest.CopyConfig(testEnv.Config)
 		brokenCfg.Host = unreachableHost
-		_, err = controllers.GetDynamicResourceInterface(context.TODO(), true, brokenCfg, nil,
+		_, err = controllers.GetDynamicResourceInterface(context.TODO(), false, brokenCfg, nil,
 			cmGVK, corev1.NamespaceDefault, logger)
 		Expect(err).NotTo(BeNil())
 	})

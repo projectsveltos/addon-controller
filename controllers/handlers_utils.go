@@ -28,7 +28,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"time"
 
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	"github.com/go-logr/logr"
@@ -547,7 +546,6 @@ func deployUnstructured(ctx context.Context, deployingToMgmtCluster bool, destCo
 		forceRecreate, featureID, clusterSummary, subresources, logger)
 }
 
-//nolint:funlen // requires a lot of arguments because kustomize and plain resources are using this function
 func deployUnstructuredPolicies(ctx context.Context, deployingToMgmtCluster bool, destConfig *rest.Config,
 	destClient client.Client, referencedUnstructured []*unstructured.Unstructured, referencedObject *corev1.ObjectReference,
 	referenceTier int32, skipNamespaceCreation, forceRecreate bool, featureID libsveltosv1beta1.FeatureID,
@@ -561,110 +559,77 @@ func deployUnstructuredPolicies(ctx context.Context, deployingToMgmtCluster bool
 
 	conflictErrorMsg := ""
 	errorMsg := ""
-	reports = make([]libsveltosv1beta1.ResourceReport, 0)
+	reports = make([]libsveltosv1beta1.ResourceReport, 0, len(referencedUnstructured))
 
-	for i := range referencedUnstructured {
-		policy := referencedUnstructured[i]
+	params := &policyDeployParams{
+		deployingToMgmtCluster: deployingToMgmtCluster,
+		destConfig:             destConfig,
+		destClient:             destClient,
+		referencedObject:       referencedObject,
+		profile:                profile,
+		profileTier:            profileTier,
+		referenceTier:          referenceTier,
+		skipNamespaceCreation:  skipNamespaceCreation,
+		forceRecreate:          forceRecreate,
+		featureID:              featureID,
+		clusterSummary:         clusterSummary,
+		subresources:           subresources,
+		logger:                 logger,
+	}
 
-		errorPrefix := fmt.Sprintf("deploying resource %s %s/%s (deploy to management cluster: %v) failed",
-			policy.GetKind(), policy.GetNamespace(), policy.GetName(), deployingToMgmtCluster)
+	for _, gvkRun := range splitSameGVKRuns(referencedUnstructured) {
+		validated := make([]*unstructured.Unstructured, 0, len(gvkRun))
+		for _, policy := range gvkRun {
+			errorPrefix := fmt.Sprintf("deploying resource %s %s/%s (deploy to management cluster: %v) failed",
+				policy.GetKind(), policy.GetNamespace(), policy.GetName(), deployingToMgmtCluster)
 
-		err := adjustNamespace(ctx, policy, clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
-			clusterSummary.Spec.ClusterType, deployingToMgmtCluster, logger)
-		if err != nil {
-			if clusterSummary.Spec.ClusterProfileSpec.ContinueOnError {
-				errorMsg += fmt.Sprintf("%v", err)
-				continue
-			}
-			return nil, fmt.Errorf("%s: %w", errorPrefix, err)
-		}
-
-		if !isResourceNamespaceValid(profile, policy, deployingToMgmtCluster) {
-			msg := "profile can only deploy resource in same namespace in the management cluster"
-			return nil, &configv1beta1.NonRetriableError{Message: msg}
-		}
-
-		if !isResourceKindAllowedForLocalProfileDeploy(profile, policy, deployingToMgmtCluster) {
-			msg := fmt.Sprintf("profile cannot deploy resource kind %s to the management cluster", policy.GetKind())
-			return nil, &configv1beta1.NonRetriableError{Message: msg}
-		}
-
-		logger.V(logs.LogDebug).Info(fmt.Sprintf("deploying resource %s %s/%s (deploy to management cluster: %v)",
-			policy.GetKind(), policy.GetNamespace(), policy.GetName(), deployingToMgmtCluster))
-
-		resource, policyHash := deployer.GetResource(policy, deployer.HasIgnoreConfigurationDriftAnnotation(policy),
-			referencedObject, profile, profileTier, referenceTier, string(featureID), logger)
-
-		dr, err := getDynamicResourceInterface(ctx, deployingToMgmtCluster, destConfig, clusterSummary,
-			policy.GroupVersionKind(), policy.GetNamespace(), logger)
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", errorPrefix, err)
-		}
-
-		var resourceInfo *deployer.ResourceInfo
-		var requeue bool
-		resourceInfo, requeue, err = deployer.CanDeployResource(
-			ctx,
-			dr,
-			policy,
-			referencedObject,
-			profile,
-			profileTier,
-			referenceTier,
-			clusterSummary.Spec.ClusterProfileSpec.TransitionFrom,
-			logger,
-		)
-		if err != nil {
-			var conflictErr *deployer.ConflictError
-			ok := errors.As(err, &conflictErr)
-			if ok {
-				conflictResourceReport := deployer.GenerateConflictResourceReport(ctx, dr, resource)
-				if clusterSummary.Spec.ClusterProfileSpec.SyncMode == configv1beta1.SyncModeDryRun {
-					reports = append(reports, *conflictResourceReport)
+			if err := adjustNamespace(ctx, policy, clusterSummary.Spec.ClusterNamespace, clusterSummary.Spec.ClusterName,
+				clusterSummary.Spec.ClusterType, deployingToMgmtCluster, logger); err != nil {
+				if clusterSummary.Spec.ClusterProfileSpec.ContinueOnError {
+					errorMsg += fmt.Sprintf("%v", err)
 					continue
-				} else {
-					conflictErrorMsg += conflictResourceReport.Message
-					if clusterSummary.Spec.ClusterProfileSpec.ContinueOnConflict {
-						continue
+				}
+				return reports, fmt.Errorf("%s: %w", errorPrefix, err)
+			}
+
+			if !isResourceNamespaceValid(profile, policy, deployingToMgmtCluster) {
+				msg := "profile can only deploy resource in same namespace in the management cluster"
+				return reports, &configv1beta1.NonRetriableError{Message: msg}
+			}
+
+			if !isResourceKindAllowedForLocalProfileDeploy(profile, policy, deployingToMgmtCluster) {
+				msg := fmt.Sprintf("profile cannot deploy resource kind %s to the management cluster", policy.GetKind())
+				return reports, &configv1beta1.NonRetriableError{Message: msg}
+			}
+
+			validated = append(validated, policy)
+		}
+
+		for _, wave := range splitUniquePolicyWaves(validated) {
+			waveResults := deployPolicyWave(ctx, wave, params)
+
+			// Append every report from the wave before returning any fatal error so
+			// resources applied by sibling goroutines are always tracked and never orphaned.
+			var fatalErr error
+			for i := range waveResults {
+				reports = append(reports, waveResults[i].reports...)
+				conflictErrorMsg += waveResults[i].conflictMsg
+				errorMsg += waveResults[i].continueErr
+				if waveResults[i].fatalErr != nil {
+					if fatalErr == nil {
+						fatalErr = waveResults[i].fatalErr
+					} else {
+						logger.Error(waveResults[i].fatalErr, "additional fatal error in parallel policy wave")
 					}
+				}
+			}
+			if fatalErr != nil {
+				var conflictErr *deployer.ConflictError
+				if errors.As(fatalErr, &conflictErr) {
 					return reports, deployer.NewConflictError(conflictErrorMsg)
 				}
+				return reports, fatalErr
 			}
-			return reports, fmt.Errorf("%s: %w", errorPrefix, err)
-		}
-
-		deployer.AddMetadata(policy, resourceInfo.GetResourceVersion(), profile,
-			clusterSummary.Spec.ClusterProfileSpec.ExtraLabels, clusterSummary.Spec.ClusterProfileSpec.ExtraAnnotations)
-
-		addStaleResourceScopingAnnotations(policy, deployingToMgmtCluster, clusterSummary)
-
-		if requeue {
-			if clusterSummary.Spec.ClusterProfileSpec.SyncMode != configv1beta1.SyncModeDryRun {
-				// No action required. Even though ClusterProfile has higher priority, it is in DryRun
-				// mode. So what's already deployed stays as it is.
-				err = requeueAllOldOwners(ctx, resourceInfo, featureID, clusterSummary, logger)
-				if err != nil {
-					return reports, fmt.Errorf("%s: %w", errorPrefix, err)
-				}
-			}
-		}
-
-		updatedPolicy, err := updateResourceCreatingNamespace(ctx, destClient, dr, clusterSummary, forceRecreate,
-			skipNamespaceCreation, policy, subresources, logger)
-		if updatedPolicy != nil {
-			resource.LastAppliedTime = &metav1.Time{Time: time.Now()}
-			reports = append(reports, *deployer.GenerateResourceReport(policyHash, resourceInfo, updatedPolicy, resource))
-		}
-
-		if err != nil {
-			logger.Error(err, fmt.Sprintf("failed to deploy resource %s %s/%s",
-				policy.GetKind(), policy.GetNamespace(), policy.GetName()))
-			reports = recordResourceApplyError(reports, clusterSummary.Spec.ClusterProfileSpec.SyncMode, resource, err)
-			if clusterSummary.Spec.ClusterProfileSpec.ContinueOnError {
-				errorMsg += fmt.Sprintf("%s: %v", errorPrefix, err)
-				continue
-			}
-			return reports, fmt.Errorf("%s: %w", errorPrefix, err)
 		}
 	}
 

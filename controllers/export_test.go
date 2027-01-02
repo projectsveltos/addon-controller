@@ -20,6 +20,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -722,4 +723,45 @@ type SetConsumer = setConsumer
 // NewSetConsumer returns a SetConsumer for tests, which cannot set the unexported fields
 func NewSetConsumer(kind, namespace, name string, creationTimestamp metav1.Time) SetConsumer {
 	return setConsumer{kind: kind, namespace: namespace, name: name, creationTimestamp: creationTimestamp}
+}
+
+// ClusterAccessChecker is the interface an access checker must implement (tests inject their own)
+type ClusterAccessChecker = clusterAccessChecker
+
+var (
+	FilterAccessibleClusters         = filterAccessibleClusters
+	RestrictClustersToServiceAccount = restrictClustersToServiceAccount
+	GetClusterAccessReconcileResult  = getClusterAccessReconcileResult
+	GetClusterGroupAndResource       = getClusterGroupAndResource
+)
+
+// SetClusterAccessChecker makes controllers use checker to verify what a ServiceAccount can get, and
+// returns a function restoring the previous one.
+func SetClusterAccessChecker(checker ClusterAccessChecker) (restore func()) {
+	clusterAccessCheckerMutex.Lock()
+	defer clusterAccessCheckerMutex.Unlock()
+
+	previous := currentClusterAccessCheck
+	currentClusterAccessCheck = checker
+
+	return func() {
+		clusterAccessCheckerMutex.Lock()
+		defer clusterAccessCheckerMutex.Unlock()
+		currentClusterAccessCheck = previous
+	}
+}
+
+// NewSubjectAccessReviewChecker returns the checker asking the kube-apiserver of c
+func NewSubjectAccessReviewChecker(c client.Client) ClusterAccessChecker {
+	return &subjectAccessReviewChecker{client: c}
+}
+
+// NewCachedClusterAccessChecker returns a checker remembering for ttl the answers of checker. now is
+// the clock the cache uses.
+func NewCachedClusterAccessChecker(checker ClusterAccessChecker, ttl time.Duration,
+	now func() time.Time) ClusterAccessChecker {
+
+	cached := newCachedClusterAccessChecker(checker, ttl)
+	cached.now = now
+	return cached
 }

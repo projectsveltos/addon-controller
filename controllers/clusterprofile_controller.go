@@ -221,6 +221,11 @@ func (r *ClusterProfileReconciler) reconcileNormal(
 	matchingCluster = append(matchingCluster, depClusters...)
 
 	matchingClusters := removeDuplicates(matchingCluster)
+	matchingClusters, err = restrictClustersToServiceAccount(ctx, profileScope.GetSpec().RestrictToAccessibleClusters,
+		"", profileScope.Profile.GetLabels(), matchingClusters, logger)
+	if err != nil {
+		return reconcile.Result{RequeueAfter: normalRequeueAfter}
+	}
 	profileScope.SetMatchingClusterRefs(matchingClusters)
 	trackMatchingClusters(configv1beta1.ClusterProfileKind, "", profileScope.Profile.GetName(),
 		len(matchingClusters), logger)
@@ -232,7 +237,7 @@ func (r *ClusterProfileReconciler) reconcileNormal(
 	}
 
 	logger.V(logs.LogDebug).Info("Reconcile success")
-	return reconcile.Result{}
+	return getClusterAccessReconcileResult(profileScope.GetSpec().RestrictToAccessibleClusters)
 }
 
 // SetupWithManager sets up the controller with the Manager.

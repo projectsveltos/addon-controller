@@ -1084,6 +1084,18 @@ type Spec struct {
 	// +optional
 	SetRefs []string `json:"setRefs,omitempty"`
 
+	// RestrictToAccessibleClusters, when set to true and the ServiceAccount labels
+	// (projectsveltos.io/serviceaccount-name and projectsveltos.io/serviceaccount-namespace) are set,
+	// makes Sveltos first find all the matching clusters (clusterSelector, clusterRefs, setRefs
+	// and dependencies), then discard the ones the ServiceAccount is not allowed to get
+	// (Kubernetes RBAC, evaluated in the management cluster).
+	// If the ServiceAccount labels are not set (or are empty), no cluster is selected.
+	// Changes to the permissions of the ServiceAccount are detected when the ClusterProfile/Profile
+	// is periodically re-evaluated, not immediately.
+	// +kubebuilder:default:=false
+	// +optional
+	RestrictToAccessibleClusters bool `json:"restrictToAccessibleClusters,omitempty"`
+
 	// SyncMode specifies how features are synced in a matching workload cluster.
 	// - OneTime means, first time a workload cluster matches the ClusterProfile,
 	// features will be deployed in such cluster. Any subsequent feature configuration

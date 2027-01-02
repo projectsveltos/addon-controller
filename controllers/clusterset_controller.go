@@ -142,6 +142,12 @@ func (r *ClusterSetReconciler) reconcileNormal(
 		return reconcile.Result{RequeueAfter: normalRequeueAfter}
 	}
 
+	matchingCluster, err = restrictClustersToServiceAccount(ctx, setScope.GetSpec().RestrictToAccessibleClusters,
+		"", setScope.Set.GetLabels(), matchingCluster, logger)
+	if err != nil {
+		return reconcile.Result{RequeueAfter: normalRequeueAfter}
+	}
+
 	setScope.SetMatchingClusterRefs(matchingCluster)
 
 	err = selectClusters(ctx, r.Client, setScope, logger)
@@ -152,7 +158,7 @@ func (r *ClusterSetReconciler) reconcileNormal(
 	r.updateMaps(setScope)
 
 	logger.V(logs.LogDebug).Info("Reconcile success")
-	return reconcile.Result{}
+	return getClusterAccessReconcileResult(setScope.GetSpec().RestrictToAccessibleClusters)
 }
 
 // SetupWithManager sets up the controller with the Manager.

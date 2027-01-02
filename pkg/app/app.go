@@ -87,6 +87,7 @@ var (
 	agentInMgmtCluster           bool
 	disableSveltosAgent          bool
 	agentClustersPerInstance     int
+	clusterAccessInterval        time.Duration
 	reportMode                   controllers.ReportMode
 	tmpReportMode                int
 	restConfigQPS                float32
@@ -286,6 +287,7 @@ func setControllersConfiguration(sveltosNamespace string) {
 	controllers.SetAgentInMgmtCluster(agentInMgmtCluster)
 	controllers.SetSveltosAgentDisabled(disableSveltosAgent)
 	controllers.SetAgentClustersPerInstance(agentClustersPerInstance)
+	controllers.SetClusterAccessReevaluationInterval(clusterAccessInterval)
 	controllers.SetSveltosNamespace(sveltosNamespace)
 }
 
@@ -304,6 +306,17 @@ func initAgentFlags(fs *pflag.FlagSet) {
 			"serves. 1 (the default) starts one drift-detection-manager per cluster. A higher value groups clusters "+
 			"of the same namespace and shard, and requires a Sveltos Enterprise license granting AgentGrouping "+
 			"(enforced by drift-detection-manager).")
+}
+
+// initClusterAccessFlags defines the flags about ClusterProfile/Profile/ClusterSet/Set restricted to the
+// clusters their ServiceAccount can get (spec.restrictToAccessibleClusters)
+func initClusterAccessFlags(fs *pflag.FlagSet) {
+	const defaultClusterAccessIntervalMinutes = 5
+	fs.DurationVar(&clusterAccessInterval, "cluster-access-reevaluation-interval",
+		defaultClusterAccessIntervalMinutes*time.Minute,
+		"How often a ClusterProfile/Profile/ClusterSet/Set with spec.restrictToAccessibleClusters set is "+
+			"re-evaluated. Changes to the RBAC permissions of the ServiceAccount are not watched: they are "+
+			"detected at the next re-evaluation.")
 }
 
 func initFlags(fs *pflag.FlagSet) {
@@ -943,6 +956,7 @@ func setupLogging() {
 	klog.InitFlags(nil)
 
 	initFlags(pflag.CommandLine)
+	initClusterAccessFlags(pflag.CommandLine)
 	pflag.CommandLine.SetNormalizeFunc(cliflag.WordSepNormalizeFunc)
 	pflag.CommandLine.AddGoFlagSet(flag.CommandLine)
 	pflag.Parse()

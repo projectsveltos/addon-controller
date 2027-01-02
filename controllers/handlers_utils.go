@@ -1459,7 +1459,10 @@ func getDynamicResourceInterface(ctx context.Context, deployingToMgmtCluster boo
 	clusterSummary *configv1beta1.ClusterSummary, gvk schema.GroupVersionKind, namespace string,
 	logger logr.Logger) (dynamic.ResourceInterface, error) {
 
-	if deployingToMgmtCluster || clusterSummary == nil {
+	if deployingToMgmtCluster {
+		return getManagementClusterDynamicResourceInterface(destConfig, gvk, namespace)
+	}
+	if clusterSummary == nil {
 		return k8s_utils.GetDynamicResourceInterface(destConfig, gvk, namespace)
 	}
 
@@ -1472,6 +1475,12 @@ func getDynamicResourceInterface(ctx context.Context, deployingToMgmtCluster boo
 func getMapperAndDynamicClient(ctx context.Context, isMgmtCluster bool, localConfig, remoteConfig *rest.Config,
 	clusterSummary *configv1beta1.ClusterSummary, logger logr.Logger,
 ) (meta.RESTMapper, dynamic.Interface, bool, error) {
+
+	if isMgmtCluster && managementClusterMapper != nil &&
+		managementClusterDynamicClient != nil && !hasImpersonation(remoteConfig) {
+
+		return managementClusterMapper, managementClusterDynamicClient, true, nil
+	}
 
 	adminNamespace, adminName := getClusterSummaryAdmin(clusterSummary)
 	if !isMgmtCluster && adminName == "" {
@@ -1586,7 +1595,12 @@ func processDeployedGVKs(ctx context.Context, isMgmtCluster bool, remoteConfig *
 		logger.V(logs.LogDebug).Info(fmt.Sprintf("removing stale resources for GVK %s", deployedGVKs[i].String()))
 		mapping, err := mapper.RESTMapping(deployedGVKs[i].GroupKind(), deployedGVKs[i].Version)
 		if err != nil && isCachedMapper && meta.IsNoMatchError(err) {
-			resetManagedDiscoveryMapper(clusterSummary)
+			if isMgmtCluster {
+				invalidateManagementClusterCachedDiscover()
+				resetManagementClusterMapper()
+			} else {
+				resetManagedDiscoveryMapper(clusterSummary)
+			}
 			mapping, err = mapper.RESTMapping(deployedGVKs[i].GroupKind(), deployedGVKs[i].Version)
 		}
 		if err != nil {

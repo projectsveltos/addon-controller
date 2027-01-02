@@ -26,6 +26,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -435,6 +436,11 @@ const MaxInitWorkers = maxInitWorkers
 func SetManagementClusterConfigForTest(config *rest.Config) *rest.Config {
 	old := managementClusterConfig
 	managementClusterConfig = config
+	if config != nil {
+		managementClusterDynamicClient, _ = dynamic.NewForConfig(config)
+	} else {
+		managementClusterDynamicClient = nil
+	}
 	return old
 }
 

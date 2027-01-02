@@ -588,7 +588,7 @@ func deployUnstructuredResources(ctx context.Context, restConfig *rest.Config,
 
 	return deployUnstructuredResourcesWithResolver(ctx, referencedUnstructured,
 		func(policy *unstructured.Unstructured) (dynamic.ResourceInterface, error) {
-			return k8s_utils.GetDynamicResourceInterface(restConfig, policy.GroupVersionKind(), policy.GetNamespace())
+			return getManagementClusterDynamicResourceInterface(restConfig, policy.GroupVersionKind(), policy.GetNamespace())
 		}, logger)
 }
 

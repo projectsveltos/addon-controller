@@ -20,13 +20,18 @@ import (
 	"context"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/discovery"
 	memory "k8s.io/client-go/discovery/cached"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/restmapper"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/projectsveltos/libsveltos/lib/k8s_utils"
 )
 
 var (
@@ -35,6 +40,7 @@ var (
 	managementClusterAPIReader client.Reader
 
 	managementClusterConfig          *rest.Config
+	managementClusterDynamicClient   dynamic.Interface
 	managementClusterMapper          *restmapper.DeferredDiscoveryRESTMapper
 	managementClusterCachedDiscovery discovery.CachedDiscoveryInterface
 
@@ -53,9 +59,61 @@ var (
 func SetManagementClusterAccess(c client.Client, config *rest.Config, dc *discovery.DiscoveryClient) {
 	managementClusterClient = c
 	managementClusterConfig = config
+	managementClusterDynamicClient = nil
+	if config != nil {
+		if dynClient, err := dynamic.NewForConfig(config); err == nil {
+			managementClusterDynamicClient = dynClient
+		}
+	}
 
 	managementClusterCachedDiscovery = memory.NewMemCacheClient(dc)
 	managementClusterMapper = restmapper.NewDeferredDiscoveryRESTMapper(managementClusterCachedDiscovery)
+}
+
+func hasImpersonation(restConfig *rest.Config) bool {
+	return restConfig != nil && (restConfig.Impersonate.UserName != "" ||
+		len(restConfig.Impersonate.Groups) > 0 ||
+		len(restConfig.Impersonate.Extra) > 0 ||
+		restConfig.Impersonate.UID != "")
+}
+
+// getManagementClusterDynamicResourceInterface resolves gvk through the cached
+// management-cluster RESTMapper (resetting once on NoMatchError for newly
+// installed CRDs) and builds a dynamic.ResourceInterface using restConfig.
+// Reuses managementClusterDynamicClient when restConfig is the unimpersonated
+// management-cluster config; builds a per-request dynamic client otherwise
+// (for example when tenant impersonation is set).
+func getManagementClusterDynamicResourceInterface(restConfig *rest.Config,
+	gvk schema.GroupVersionKind, namespace string) (dynamic.ResourceInterface, error) {
+
+	if managementClusterMapper == nil {
+		return k8s_utils.GetDynamicResourceInterface(restConfig, gvk, namespace)
+	}
+
+	mapping, err := managementClusterMapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+	if err != nil && meta.IsNoMatchError(err) {
+		invalidateManagementClusterCachedDiscover()
+		resetManagementClusterMapper()
+		mapping, err = managementClusterMapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	var dynClient dynamic.Interface
+	if restConfig == managementClusterConfig && managementClusterDynamicClient != nil && !hasImpersonation(restConfig) {
+		dynClient = managementClusterDynamicClient
+	} else {
+		dynClient, err = dynamic.NewForConfig(restConfig)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if mapping.Scope.Name() == meta.RESTScopeNameNamespace {
+		return dynClient.Resource(mapping.Resource).Namespace(namespace), nil
+	}
+	return dynClient.Resource(mapping.Resource), nil
 }
 
 // SetManagementClusterAPIReader sets the reader, not served from a cache, used to decide in which

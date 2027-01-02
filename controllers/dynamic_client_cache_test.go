@@ -101,19 +101,57 @@ var _ = Describe("Cached dynamic resource interface", func() {
 		Expect(counting.discoveryCalls.Load()).To(Equal(afterFirst))
 	})
 
-	It("calls k8s_utils directly when targeting the management cluster", func() {
+	It("uses cached management-cluster discovery, honors impersonation, and falls back for other hosts", func() {
 		cmGVK := schema.GroupVersionKind{Version: testV1APIVersion, Kind: testKindConfigMap}
 		logger := textlogger.NewLogger(textlogger.NewConfig())
 
-		dr, err := controllers.GetDynamicResourceInterface(context.TODO(), true, testEnv.Config, nil,
+		// Wrap a copy of testEnv.Config (same host as managementClusterConfig) to count
+		// any uncached discovery requests.
+		counting := &discoveryCountingRT{}
+		wrappedCfg := rest.CopyConfig(testEnv.Config)
+		wrappedCfg.WrapTransport = func(rt http.RoundTripper) http.RoundTripper {
+			counting.base = rt
+			return counting
+		}
+
+		for range 5 {
+			dr, err := controllers.GetDynamicResourceInterface(context.TODO(), true, wrappedCfg, nil,
+				cmGVK, corev1.NamespaceDefault, logger)
+			Expect(err).To(BeNil())
+			Expect(dr).NotTo(BeNil())
+		}
+		Expect(counting.discoveryCalls.Load()).To(Equal(int64(0)))
+
+		// Impersonated management-cluster config must still skip discovery AND send the
+		// Impersonate-User header on API requests instead of reusing the admin dynamic client.
+		var sawImpersonate atomic.Value
+		impCfg := rest.CopyConfig(testEnv.Config)
+		impCfg.Impersonate = rest.ImpersonationConfig{UserName: "system:serviceaccount:tenant-a:admin"}
+		impCfg.WrapTransport = func(rt http.RoundTripper) http.RoundTripper {
+			return roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if u := req.Header.Get("Impersonate-User"); u != "" {
+					sawImpersonate.Store(u)
+				}
+				return rt.RoundTrip(req)
+			})
+		}
+		dr, err := controllers.GetDynamicResourceInterface(context.TODO(), true, impCfg, nil,
 			cmGVK, corev1.NamespaceDefault, logger)
 		Expect(err).To(BeNil())
-		Expect(dr).NotTo(BeNil())
+		_, _ = dr.Get(context.TODO(), "nonexistent-"+randomString(), metav1.GetOptions{})
+		Expect(sawImpersonate.Load()).To(Equal("system:serviceaccount:tenant-a:admin"))
 
+		// When not targeting the management cluster and clusterSummary is nil, fall back to k8s_utils.
 		brokenCfg := rest.CopyConfig(testEnv.Config)
 		brokenCfg.Host = unreachableHost
-		_, err = controllers.GetDynamicResourceInterface(context.TODO(), true, brokenCfg, nil,
+		_, err = controllers.GetDynamicResourceInterface(context.TODO(), false, brokenCfg, nil,
 			cmGVK, corev1.NamespaceDefault, logger)
 		Expect(err).NotTo(BeNil())
 	})
 })
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}

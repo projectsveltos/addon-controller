@@ -201,7 +201,7 @@ func (r *ClusterSummaryReconciler) proceedDeployingFeature(ctx context.Context, 
 			// Race: when a blocking profile is deleted while this CS's deploy was still in
 			// progress (IsInProgress=true prevented requeueClusterSummary from running), the
 			// conflict may already be gone by the time we process this result. If so, skip
-			// FailedNonRetriable and fall through to submit a new deploy immediately.
+			// FailedNonRetriable and requeue so that a new deploy is submitted.
 			var nonRetriableError *configv1beta1.NonRetriableError
 			if f.id == libsveltosv1beta1.FeatureHelm && errors.As(deployerError, &nonRetriableError) &&
 				r.helmConflictResolved(ctx, clusterSummaryScope, logger) {
@@ -209,12 +209,11 @@ func (r *ClusterSummaryReconciler) proceedDeployingFeature(ctx context.Context, 
 				provisioning := libsveltosv1beta1.FeatureStatusProvisioning
 				r.updateFeatureStatus(clusterSummaryScope, f.id, &provisioning, currentHash, nil, logger)
 				return fmt.Errorf("helm conflict resolved, requeuing")
-			} else {
-				shouldReturn, err := r.handleDeployerError(deployerError, clusterSummaryScope, f, currentHash, logger)
-				if shouldReturn {
-					return err
-				}
 			}
+
+			// A failed result is never retried from within this reconciliation: the error is returned
+			// so that the caller paces the retry (NextReconcileTime backoff, or ConflictRetryTime).
+			return r.handleDeployerError(deployerError, clusterSummaryScope, f, currentHash, logger)
 		}
 		if *deployerStatus == libsveltosv1beta1.FeatureStatusProvisioning {
 			return sveltosotel.NewWaitingError("feature is still being provisioned")
@@ -257,8 +256,14 @@ func (r *ClusterSummaryReconciler) proceedDeployingFeature(ctx context.Context, 
 	return sveltosotel.NewWaitingError("request is queued")
 }
 
+// handleDeployerError handles the error of a failed deployer result. The failure is never retried
+// right away: with OnComplete waking the reconciler as soon as a request fails, doing so would retry in
+// a tight loop and bypass the backoff. The returned error, if any, is the one the caller must return so
+// that proceedDeployingClusterSummary applies NextReconcileTime backoff (ConflictRetryTime for conflicts,
+// HealthErrorRetryTime for health checks). It is nil when no retry is needed: the failure is non-retriable
+// or MaxConsecutiveFailures has been reached.
 func (r *ClusterSummaryReconciler) handleDeployerError(deployerError error, clusterSummaryScope *scope.ClusterSummaryScope,
-	f feature, currentHash []byte, logger logr.Logger) (bool, error) {
+	f feature, currentHash []byte, logger logr.Logger) error {
 
 	clusterSummary := clusterSummaryScope.ClusterSummary
 
@@ -275,7 +280,7 @@ func (r *ClusterSummaryReconciler) handleDeployerError(deployerError error, clus
 			"Feature %s for cluster %s %s/%s failed with non-retriable error: %s",
 			f.id, clusterSummary.Spec.ClusterType, clusterSummary.Spec.ClusterNamespace,
 			clusterSummary.Spec.ClusterName, deployerError.Error())
-		return true, nil
+		return nil
 	}
 	var templateError *configv1beta1.TemplateInstantiationError
 	if errors.As(deployerError, &templateError) {
@@ -286,12 +291,12 @@ func (r *ClusterSummaryReconciler) handleDeployerError(deployerError error, clus
 			"Feature %s for cluster %s %s/%s failed to instantiate template: %s",
 			f.id, clusterSummary.Spec.ClusterType, clusterSummary.Spec.ClusterNamespace,
 			clusterSummary.Spec.ClusterName, deployerError.Error())
-		return true, nil
+		return nil
 	}
-	// A failing health check paces its own retries at HealthErrorRetryTime instead of falling
-	// through to an immediate redeploy below, but it is still a consecutive failure like any
-	// other: once MaxConsecutiveFailures is reached, honor it the same way every other error
-	// type does, instead of retrying forever regardless of the configured limit.
+	// A failing health check paces its own retries at HealthErrorRetryTime instead of the generic
+	// backoff, but it is still a consecutive failure like any other: once MaxConsecutiveFailures
+	// is reached, honor it the same way every other error type does, instead of retrying forever
+	// regardless of the configured limit.
 	//
 	// The caller already recorded this failure as FeatureStatusFailed with this same
 	// deployerError before calling handleDeployerError, so below max there is nothing left to
@@ -300,19 +305,16 @@ func (r *ClusterSummaryReconciler) handleDeployerError(deployerError error, clus
 	if errors.As(deployerError, &healthCheckError) {
 		if r.maxNumberOfConsecutiveFailureReached(clusterSummaryScope, f, logger) {
 			r.markMaxConsecutiveFailuresReached(clusterSummaryScope, f, currentHash, logger)
-			return true, nil
+			return nil
 		}
-		return true, healthCheckError
+		return healthCheckError
 	}
 	if r.maxNumberOfConsecutiveFailureReached(clusterSummaryScope, f, logger) {
 		r.markMaxConsecutiveFailuresReached(clusterSummaryScope, f, currentHash, logger)
-		return true, nil
+		return nil
 	}
 
-	// Return the error without queuing another deploy immediately so proceedDeployingClusterSummary
-	// can apply NextReconcileTime backoff (or ConflictRetryTime for conflicts). With OnComplete
-	// waking the reconciler as soon as a job fails, falling through would retry in a tight loop.
-	return true, deployerError
+	return deployerError
 }
 
 // handlePullModeProvisioned handles the Provisioned state for a feature in pull mode.

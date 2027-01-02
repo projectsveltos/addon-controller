@@ -666,6 +666,8 @@ var (
 	EnableFastSSAUpgrade                     = enableFastSSAUpgrade
 	UseParallelApply                         = useParallelApply
 	SplitSameKindWaves                       = splitSameKindWaves
+	SplitSameGVKRuns                         = splitSameGVKRuns
+	SplitUniquePolicyWaves                   = splitUniquePolicyWaves
 	WrapActionConfigSkipReachable            = wrapActionConfigSkipReachable
 )
 

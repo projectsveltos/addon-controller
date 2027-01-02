@@ -309,7 +309,10 @@ func (r *ClusterSummaryReconciler) handleDeployerError(deployerError error, clus
 		return true, nil
 	}
 
-	return false, deployerError
+	// Return the error without queuing another deploy immediately so proceedDeployingClusterSummary
+	// can apply NextReconcileTime backoff (or ConflictRetryTime for conflicts). With OnComplete
+	// waking the reconciler as soon as a job fails, falling through would retry in a tight loop.
+	return true, deployerError
 }
 
 // handlePullModeProvisioned handles the Provisioned state for a feature in pull mode.
@@ -593,8 +596,13 @@ func (r *ClusterSummaryReconciler) processUndeployResult(ctx context.Context, cl
 
 			r.updateFeatureStatus(clusterSummaryScope, f.id, status, nil, nil, logger)
 			return nil
-		} else { // if *status != libsveltosv1beta1.FeatureStatusRemoved
-			r.updateFeatureStatus(clusterSummaryScope, f.id, status, nil, result.Err, logger)
+		}
+
+		r.updateFeatureStatus(clusterSummaryScope, f.id, status, nil, result.Err, logger)
+		if result.Err != nil {
+			// Return without queuing another cleanup immediately so reconcileDelete paces retries
+			// with deleteRequeueAfter instead of looping on OnComplete wakeups.
+			return result.Err
 		}
 	}
 

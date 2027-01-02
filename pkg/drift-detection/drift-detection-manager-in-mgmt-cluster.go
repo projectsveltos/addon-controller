@@ -61,7 +61,7 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: metadata.namespace
-        image: docker.io/projectsveltos/drift-detection-manager@sha256:c0113e8c2bd0b430703e8f9585e5e1f6f75c1aeb1b5a351206d0b742c54a3e4b
+        image: docker.io/projectsveltos/drift-detection-manager@sha256:2be1409eeb5886af2586e733c8a2e8be9a0b4fbea8b6ae81b62ec52f56cb78eb
         livenessProbe:
           failureThreshold: 3
           httpGet:

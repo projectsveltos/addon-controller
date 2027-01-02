@@ -817,8 +817,7 @@ var _ = Describe("ClustersummaryDeployer", func() {
 			CheckName: randomString(),
 		}
 
-		shouldReturn, err := controllers.HandleDeployerError(reconciler, healthErr, clusterSummaryScope, f, nil, logger)
-		Expect(shouldReturn).To(BeTrue())
+		err := controllers.HandleDeployerError(reconciler, healthErr, clusterSummaryScope, f, nil, logger)
 		var returnedHealthErr *clusterops.HealthCheckError
 		Expect(errors.As(err, &returnedHealthErr)).To(BeTrue())
 
@@ -852,8 +851,7 @@ var _ = Describe("ClustersummaryDeployer", func() {
 
 		// Once MaxConsecutiveFailures is reached, a health check failure must stop being retried
 		// just like any other error type, instead of retrying forever.
-		shouldReturn, err := controllers.HandleDeployerError(reconciler, healthErr, clusterSummaryScope, f, nil, logger)
-		Expect(shouldReturn).To(BeTrue())
+		err := controllers.HandleDeployerError(reconciler, healthErr, clusterSummaryScope, f, nil, logger)
 		Expect(err).To(BeNil())
 
 		fs := controllers.GetFeatureSummaryForFeatureID(clusterSummary, libsveltosv1beta1.FeatureResources)
